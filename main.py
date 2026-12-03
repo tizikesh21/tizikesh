@@ -784,6 +784,8 @@ async def _telemt_sync_root_vhost():
                 _TELEMT_ROOT_SYNC_STATE["last_error"] = ""
                 WEBPROXY_STATE["child_errors"].pop(_TELEMT_ROOT_CHILD_UID, None)
             return
+        if not _telemt_valid_web_host(host):
+            return
         if key == _TELEMT_ROOT_PROFILE_KEY and _TELEMT_ROOT_CHILD_UID in _TELEMT_PROVISIONED.get("web", set()):
             if await _telemt_root_child_is_rooted():
                 WEBPROXY_STATE["child_errors"].pop(_TELEMT_ROOT_CHILD_UID, None)
@@ -868,6 +870,24 @@ def _telemt_valid_tls_host(host):
     except ValueError:
         return False
     return bool(parsed.hostname)
+
+
+def _telemt_valid_web_host(host):
+    if not isinstance(host, str):
+        return False
+    text = host.strip().lower()
+    if not text or len(text) > 253 or "." not in text:
+        return False
+    if not re.match(r"^[a-z0-9][a-z0-9.-]*[a-z0-9]$", text):
+        return False
+    for label in text.split("."):
+        if not label or label.startswith("-") or label.endswith("-"):
+            return False
+    try:
+        ipaddress.ip_address(text)
+        return False
+    except ValueError:
+        return True
 
 
 def _telemt_mtproto_default_domain(request=None):
@@ -1237,6 +1257,9 @@ def validate_transport_fields(body):
     for key in ("custom_sni", "custom_host", "ech_sni"):
         if key in body and str(body.get(key) or "").strip() and not _valid_host_name(body.get(key)):
             raise HTTPException(status_code=400, detail="Invalid host name for " + key)
+    for key in ("custom_sni", "custom_host", "ech_sni"):
+        if key in body and str(body.get(key) or "").strip() and _is_placeholder_host(body.get(key)):
+            body[key] = ""
     if "ech_doh" in body and str(body.get("ech_doh") or "").strip():
         doh = str(body.get("ech_doh")).strip()
         if not validate_ech_config_url(doh):
@@ -1590,6 +1613,20 @@ def domain_matches_list(host, raw):
         elif host_lower == entry or host_lower.endswith("." + entry):
             return True
     return False
+
+
+def _is_example_domain(value):
+    return str(value or "").strip().lower().rstrip(".") == "example.com"
+
+
+def _clean_example_sni_host(value, domain):
+    if _is_example_domain(value):
+        return domain
+    return str(value or "").strip() or domain
+
+
+def _strip_example_domains(raw):
+    return [d for d in parse_domain_list(raw) if not _is_example_domain(d)]
 
 
 def is_domain_blocked_for_link(host, link):
@@ -3345,15 +3382,108 @@ async def handle_ss_ws(websocket, link, uuid, client_ip, conn_id, first_chunk):
         pass
 
 
+_W8_PLACEHOLDER_HOSTS = {"localhost", "example.com", "0.0.0.0", "127.0.0.1", "::1", "0:0:0:0:0:0:0:1"}
+
+
+def _is_placeholder_host(value):
+    text = str(value or "").strip().lower()
+    if text.startswith("[") and "]" in text:
+        text = text[1:text.index("]")]
+    elif text.count(":") == 1:
+        text = text.split(":")[0]
+    if not text:
+        return True
+    if text in _W8_PLACEHOLDER_HOSTS:
+        return True
+    if text == "example.com" or text.endswith(".example.com"):
+        return True
+    try:
+        addr = ipaddress.ip_address(text)
+        if addr.is_loopback or addr.is_unspecified:
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def _effective_sni_for_link(source, domain):
+    raw = ""
+    if isinstance(source, dict):
+        raw = str(source.get("custom_sni") or "").strip()
+    if raw and not _is_placeholder_host(raw):
+        return raw
+    return str(domain or "")
+
+
+def _effective_host_for_link(source, domain):
+    raw = ""
+    if isinstance(source, dict):
+        raw = str(source.get("custom_host") or "").strip()
+    if raw and not _is_placeholder_host(raw):
+        return raw
+    return str(domain or "")
+
+
+def _effective_server_address(address, domain):
+    raw = str(address or "").strip()
+    if raw and not _is_placeholder_host(raw):
+        return raw
+    return str(domain or "")
+
+
+def _sanitize_address_entries(entries, domain):
+    cleaned = []
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            addr = str(entry.get("address") or "").strip()
+            if addr and not _is_placeholder_host(addr):
+                cleaned.append(entry)
+        elif isinstance(entry, str):
+            addr = str(entry).strip()
+            if addr and not _is_placeholder_host(addr):
+                cleaned.append({"address": addr, "flag": "", "name": "", "sort_number": 0})
+    if not cleaned and domain:
+        cleaned.append({"address": str(domain), "flag": "", "name": "", "sort_number": 0})
+    return cleaned
+
+
+def _sanitize_address_list(addresses, domain):
+    cleaned = []
+    for addr in addresses or []:
+        text = str(addr or "").strip()
+        if text and not _is_placeholder_host(text):
+            cleaned.append(text)
+    if not cleaned and domain:
+        cleaned.append(str(domain))
+    return cleaned
+
+
+def _effective_used_bytes(link):
+    if not link:
+        return 0
+    used = int(link.get("used_bytes") or 0)
+    used += int(_live_proxy_unflushed_bytes(str(link.get("uid") or "")) or 0)
+    return max(0, used)
+
+
+def _quota_remaining_bytes(link):
+    if not link:
+        return None
+    limit = int(link.get("limit_bytes") or 0)
+    if limit <= 0:
+        return None
+    return max(0, limit - _effective_used_bytes(link))
+
+
 def generate_vmess_link(uid, remark="SulgX", address=None, extra=None, server_domain=None):
     domain = server_domain or get_domain()
-    addr = address if address else domain
+    addr = _effective_server_address(address, domain)
     path = get_effective_path(extra) if extra else DEFAULT_PATH
     path = path.replace("{uid}", uid)
     if extra and extra.get("random_path", False):
         path = "/" + _random_path_prefix(uid) + path
-    sni = (extra.get("custom_sni") or domain) if extra else domain
-    host = (extra.get("custom_host") or domain) if extra else domain
+    sni = _effective_sni_for_link(extra, domain) if extra else domain
+    host = _effective_host_for_link(extra, domain) if extra else domain
     fingerprint = (extra.get("fingerprint") or extra.get("custom_fp") or "chrome") if extra else "chrome"
     if not fingerprint or fingerprint.lower() == "none":
         fingerprint = ""
@@ -3376,13 +3506,13 @@ def generate_vmess_link(uid, remark="SulgX", address=None, extra=None, server_do
 
 def generate_trojan_link(uid, remark="SulgX", address=None, extra=None, server_domain=None):
     domain = server_domain or get_domain()
-    addr = address if address else domain
+    addr = _effective_server_address(address, domain)
     path = get_effective_path(extra) if extra else DEFAULT_PATH
     path = path.replace("{uid}", uid)
     if extra and extra.get("random_path", False):
         path = "/" + _random_path_prefix(uid) + path
-    sni = (extra.get("custom_sni") or domain) if extra else domain
-    host = (extra.get("custom_host") or domain) if extra else domain
+    sni = _effective_sni_for_link(extra, domain) if extra else domain
+    host = _effective_host_for_link(extra, domain) if extra else domain
     fingerprint = (extra.get("fingerprint") or extra.get("custom_fp") or "chrome") if extra else "chrome"
     if not fingerprint or fingerprint.lower() == "none":
         fingerprint = ""
@@ -3414,13 +3544,13 @@ def generate_trojan_link(uid, remark="SulgX", address=None, extra=None, server_d
 
 def generate_ss_link(uid, remark="SulgX", address=None, extra=None, server_domain=None):
     domain = server_domain or get_domain()
-    addr = address if address else domain
+    addr = _effective_server_address(address, domain)
     path = get_effective_path(extra) if extra else DEFAULT_PATH
     path = path.replace("{uid}", uid)
     if extra and extra.get("random_path", False):
         path = "/" + _random_path_prefix(uid) + path
-    sni = (extra.get("custom_sni") or domain) if extra else domain
-    host = (extra.get("custom_host") or domain) if extra else domain
+    sni = _effective_sni_for_link(extra, domain) if extra else domain
+    host = _effective_host_for_link(extra, domain) if extra else domain
     port = extra.get("port", 443) if extra else 443
     method = (extra.get("ss_method") or "2022-blake3-aes-256-gcm") if extra else "2022-blake3-aes-256-gcm"
     if method not in SS_METHODS:
@@ -3676,6 +3806,8 @@ def _proxy_public_endpoint(link, domain):
     if declared is not None:
         return str(domain or ""), int(declared[0])
     if link.get("tcp_public_domain") and link.get("tcp_public_port"):
+        if _is_placeholder_host(str(link.get("tcp_public_domain") or "")):
+            return None, None
         try:
             return str(link.get("tcp_public_domain")), int(link.get("tcp_public_port") or 0)
         except (TypeError, ValueError):
@@ -3943,6 +4075,12 @@ async def _probe_raw_port_public(link, domain):
         link["port_check_detail"] = "declared published port " + str(public_port) + " (deployment-declared; self-probe could not verify reachability: " + detail + ")"
         return True, link["port_check_detail"]
     if link.get("tcp_public_domain") and link.get("tcp_public_port"):
+        if _is_placeholder_host(str(link.get("tcp_public_domain") or "")):
+            link["public_endpoint_host"] = None
+            link["public_endpoint_port"] = None
+            link["port_public_reachable"] = False
+            link["port_check_detail"] = "stored TCP proxy endpoint is a loopback or placeholder host and is not a public endpoint"
+            return False, "stored TCP proxy endpoint is a loopback or placeholder host and is not a public endpoint"
         try:
             public_port = int(link.get("tcp_public_port") or 0)
         except (TypeError, ValueError):
@@ -4069,14 +4207,28 @@ async def _listener_cards(public_port, request=None):
         await _telemt_refresh_web_status()
     except Exception:
         pass
-    cards = [
-        {"id": "vless", "name": "VLESS", "protocol": "vless-ws", "port": port, "enabled": True, "reason": "", "reason_code": "running_panel"},
-        {"id": "vmess", "name": "VMess", "protocol": "vmess-ws", "port": port, "enabled": True, "reason": "", "reason_code": "running_panel"},
-        {"id": "trojan", "name": "Trojan", "protocol": "trojan-ws", "port": port, "enabled": True, "reason": "", "reason_code": "running_panel"},
-        {"id": "shadowsocks", "name": "Shadowsocks", "protocol": "ss-ws", "port": port, "enabled": True, "reason": "", "reason_code": "running_panel"},
-    ]
     async with LINKS_LOCK:
         rows = list(LINKS.values())
+    cards = []
+    for _cid, _cname, _cproto in (("vless", "VLESS", "vless-ws"), ("vmess", "VMess", "vmess-ws"), ("trojan", "Trojan", "trojan-ws"), ("shadowsocks", "Shadowsocks", "ss-ws")):
+        _ws_link = None
+        for _row in rows:
+            if (_row.get("protocol") or "") == _cproto and _row.get("active"):
+                _ws_link = _row
+                break
+        if _ws_link is None:
+            for _row in rows:
+                if (_row.get("protocol") or "") == _cproto:
+                    _ws_link = _row
+                    break
+        _ws_on = _ws_link is not None and bool(_ws_link.get("active"))
+        _ws_port = port
+        if _ws_link is not None:
+            try:
+                _ws_port = str(int(_ws_link.get("port") or port or 0) or port)
+            except (TypeError, ValueError):
+                _ws_port = port
+        cards.append({"id": _cid, "name": _cname, "protocol": _cproto, "port": _ws_port, "enabled": bool(_ws_on), "reason": "" if _ws_on else "No enabled " + _cname + " inbound", "reason_code": "running_panel" if _ws_on else "no_inbound"})
     for _pid, _pname, _pport in (("socks5", "SOCKS5", SOCKS_PORT), ("mtproto", "MTProto", TG_PROXY_PORT), ("http-proxy", "HTTP proxy", HTTP_PROXY_PORT)):
         _card_link = None
         for _row in rows:
@@ -4782,8 +4934,6 @@ def proxy_link_for_uid(uid, protocol, host, port, variant="dd", domain="www.goog
         if protocol == "webproxy":
             if not stored.get("active"):
                 return ""
-            if not _proxy_inbound_enabled(merged):
-                return ""
         elif not _proxy_inbound_enabled(merged):
             return ""
     if protocol in ("socks5", "mtproto", "http-proxy"):
@@ -4835,6 +4985,8 @@ def proxy_links_for_link(link, host):
         _tcp_port = int(_pub_port)
     _link_enabled = _proxy_inbound_enabled(link) if protocol in PROXY_PROTOCOLS else True
     out = {"protocol_link": proxy_link_for_uid(uid, protocol, host, port, variant, domain, token), "enabled": _link_enabled, "reason": "" if _link_enabled else _proxy_inbound_disabled_reason(link)}
+    _liveness_code = _proxy_liveness_state(protocol, link)[1]
+    out["listener_state"] = _liveness_code
     if protocol in ("socks5", "mtproto", "http-proxy"):
         out["raw_port_available"] = None if link.get("port_public_reachable") is None else bool(link.get("port_public_reachable"))
         out["raw_port_note"] = _proxy_raw_port_unavailable_text(link) if link.get("port_public_reachable") is False else ""
@@ -4848,7 +5000,7 @@ def proxy_links_for_link(link, host):
             out["variants"] = tgproxy.mtproxy_links_for_uid(_tcp_host, _tcp_port, uid, domain)
         out["variant"] = variant
     if protocol == "webproxy":
-        if token and link.get("active") and _link_enabled:
+        if token and link.get("active"):
             try:
                 out["all_ports"] = [{"port": port, "token": token, "secret": _web_link_secret_for_link(link, port), "link": _web_link(host, token, link, port), "link_https": _web_link_https(host, token, link, port)}]
             except ValueError:
@@ -4869,7 +5021,7 @@ def proxy_links_for_link(link, host):
     if protocol == "webproxy":
         out["port"] = port
         out["webproxy_token"] = token
-        if token and link.get("active") and _link_enabled:
+        if token and link.get("active"):
             try:
                 out["secret"] = _web_link_secret_for_link(link, port)
                 out["link_https"] = _web_link_https(host, token, link, port)
@@ -5450,10 +5602,10 @@ def _web_quota_remaining(uid):
     limit = int(link.get("limit_bytes") or 0)
     if limit <= 0:
         return None
-    return max(0, limit - int(link.get("used_bytes") or 0))
+    return _quota_remaining_bytes(link)
 
 def _reconcile_stats_total():
-    new_total = sum(int(l.get("used_bytes") or 0) for l in LINKS.values())
+    new_total = sum(_effective_used_bytes(l) for l in LINKS.values())
     old_total = int(stats.get("total_bytes") or 0)
     old_split = int(stats.get("upload_bytes") or 0) + int(stats.get("download_bytes") or 0)
     if old_total > 0 and old_split > 0:
@@ -6073,7 +6225,7 @@ def _tg_inbound_page_keyboard(items, page, action_prefix, page_prefix):
     return keyboard, page, pages, total
 
 async def _tg_send_traffic_message(chat_id, lang, link):
-    used = round(link["used_bytes"] / 1_073_741_824, 2)
+    used = round(_effective_used_bytes(link) / 1_073_741_824, 2)
     limit = round(link["limit_bytes"] / 1_073_741_824, 2) if link["limit_bytes"] else "∞"
     active = "✅" if link.get("active") else "❌"
     expires = _tg_format_expiry(link.get("expires_at"))
@@ -6328,7 +6480,7 @@ async def handle_telegram_user_info(chat_id, uid):
         msg = "Inbound not found." if lang == "en" else "اینباند یافت نشد."
         await send_telegram_message(chat_id, msg)
         return
-    used = round(link["used_bytes"] / 1_073_741_824, 2)
+    used = round(_effective_used_bytes(link) / 1_073_741_824, 2)
     limit = round(link["limit_bytes"] / 1_073_741_824, 2) if link["limit_bytes"] else "∞"
     expires = _tg_format_expiry(link.get("expires_at"))
     active = "✅" if link.get("active") else "❌"
@@ -7849,18 +8001,39 @@ async def telegram_reporter():
 
         await asyncio.sleep(3600 * interval_hours)
 
+_LAST_PUBLIC_DOMAIN = ""
+
+
+def _clean_host_header_value(raw: str) -> str:
+    host = (raw or "").split(",")[0].strip().split(":")[0].strip().lower()
+    if not host or len(host) > 253:
+        return ""
+    if re.fullmatch(r"[a-z0-9.-]+", host) is None:
+        return ""
+    for label in host.split("."):
+        if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
+            return ""
+    return host
+
+
 def _host_header_domain(request: Optional[Request] = None) -> str:
+    global _LAST_PUBLIC_DOMAIN
     if not request:
         return ""
     trusted = _trusted_panel_domains()
-    if not trusted:
-        return ""
     for header in ("x-forwarded-host", "host"):
         raw = request.headers.get(header, "")
-        if raw:
-            host = raw.split(",")[0].strip().split(":")[0].strip().lower()
+        if not raw:
+            continue
+        host = _clean_host_header_value(raw)
+        if not host:
+            continue
+        if trusted:
             if host in trusted:
                 return host
+        elif _is_trusted_proto_peer(request):
+            _LAST_PUBLIC_DOMAIN = host
+            return host
     return ""
 
 
@@ -7872,6 +8045,8 @@ def get_domain(request: Optional[Request] = None) -> str:
         val = os.environ.get(var)
         if val:
             return val.replace("https://", "").replace("http://", "").rstrip("/")
+    if _LAST_PUBLIC_DOMAIN:
+        return _LAST_PUBLIC_DOMAIN
     return "localhost"
 
 
@@ -7881,6 +8056,8 @@ def get_domain_source(request: Optional[Request] = None) -> str:
     for var in ("DOMAIN", "RAILWAY_PUBLIC_DOMAIN", "RENDER_EXTERNAL_URL"):
         if os.environ.get(var):
             return "env-" + var
+    if _LAST_PUBLIC_DOMAIN:
+        return "learned-host"
     return "localhost-fallback"
 
 def validate_address(addr: str) -> bool:
@@ -7930,13 +8107,13 @@ def generate_vless_link(uid: str, remark: str = "SulgX", address: str = None, ex
     cache_key = f"{uid}:{remark}:{address}:{domain}:" + (json.dumps(extra) if extra else '')
     if cache_key in link_cache and link_cache[cache_key]["expires"] > time.time():
         return link_cache[cache_key]["link"]
-    addr = address if address else domain
+    addr = _effective_server_address(address, domain)
     path = get_effective_path(extra) if extra else DEFAULT_PATH
     path = path.replace("{uid}", uid)
     if extra and extra.get("random_path", False):
         path = "/" + _random_path_prefix(uid) + path
-    sni = (extra.get("custom_sni") or domain) if extra else domain
-    host = (extra.get("custom_host") or domain) if extra else domain
+    sni = _effective_sni_for_link(extra, domain) if extra else domain
+    host = _effective_host_for_link(extra, domain) if extra else domain
     fragment = fragment_spec_for_link(extra) if extra else ""
     allow_insecure = extra.get("allow_insecure", False) if extra else False
     ech_enabled, ech_sni, ech_doh = resolve_ech_for_link(extra)
@@ -9206,7 +9383,7 @@ async def _tcp_proxy_reconcile():
 def _tcp_proxy_status(link):
     if link is None or not link.get("tcp_public_domain"):
         return None
-    used = int(link.get("used_bytes") or 0)
+    used = _effective_used_bytes(link)
     limit = int(link.get("limit_bytes") or 0)
     remaining_hours = None
     expires = parse_expires_at(link.get("expires_at"))
@@ -10083,6 +10260,10 @@ async def full_backup(_=Depends(require_auth)):
         item["webproxy_secret_set"] = bool(link.get("webproxy_secret_enc"))
         item["outbound_proxy_pass"] = ""
         item["outbound_proxy_pass_set"] = bool(link.get("outbound_proxy_pass"))
+        if _is_placeholder_host(item.get("custom_sni", "")):
+            item["custom_sni"] = ""
+        if _is_placeholder_host(item.get("custom_host", "")):
+            item["custom_host"] = ""
         clean_links.append(item)
     backup = {"links": clean_links, "addresses": addrs, "settings": settings, "secrets_excluded": sorted(present_secrets)}
     return backup
@@ -10565,7 +10746,11 @@ async def create_link(request: Request, _=Depends(require_auth)):
     now = datetime.now(UTC).isoformat()
     custom_path = body.get("custom_path", "")
     custom_sni = body.get("custom_sni", "")
+    if _is_example_domain(custom_sni):
+        custom_sni = ""
     custom_host = body.get("custom_host", "")
+    if _is_example_domain(custom_host):
+        custom_host = ""
     custom_fp = body.get("custom_fp", "chrome")
     color = body.get("color", "#3b82f6")
     flag = body.get("flag", "")
@@ -10688,8 +10873,8 @@ async def create_link(request: Request, _=Depends(require_auth)):
     if xray_dns_mode not in ("doh", "fakedns", "direct"):
         raise HTTPException(status_code=400, detail="Invalid xray_dns_mode")
     xray_doh_url = body.get("xray_doh_url", "")
-    xray_allowed_domains = body.get("xray_allowed_domains", "")
-    xray_blocked_domains = ",".join(parse_domain_list(body.get("xray_blocked_domains", "")))
+    xray_allowed_domains = ",".join(_strip_example_domains(body.get("xray_allowed_domains", "")))
+    xray_blocked_domains = ",".join(_strip_example_domains(body.get("xray_blocked_domains", "")))
     profile = str(body.get("profile", "default") or "default").strip()
     if profile == "normal":
         profile = "default"
@@ -10805,6 +10990,7 @@ async def create_link(request: Request, _=Depends(require_auth)):
             raise HTTPException(status_code=500, detail="Database insert failed: " + str(e))
         LINKS[uid] = link_data
     await db_execute("UPDATE links SET mtproto_variant = ?, mtproto_domain = ?, vmess_security = ?, webproxy_token = ?, webproxy_secret_enc = ?, proxy_username = ?, proxy_password = ?, profile = ?, ech_preset = ?, xray_blocked_domains = ? WHERE uid = ?", "UPDATE links SET mtproto_variant = $1, mtproto_domain = $2, vmess_security = $3, webproxy_token = $4, webproxy_secret_enc = $5, proxy_username = $6, proxy_password = $7, profile = $8, ech_preset = $9, xray_blocked_domains = $10 WHERE uid = $11", (mtproto_variant, mtproto_domain, vmess_security, _web_token, _web_secret_enc, _proxy_user, _proxy_pw, profile, ech_preset, xray_blocked_domains, uid))
+    domain = get_domain(request)
     await _telemt_sync_link(LINKS.get(uid))
     await _proxy_ensure_inbound_ports(LINKS.get(uid))
     await refresh_proxy_listener_status(force=True)
@@ -10825,7 +11011,6 @@ async def create_link(request: Request, _=Depends(require_auth)):
              "protocol": protocol, "fingerprint": fingerprint, "alpn": alpn, "port": port,
              "udp_enabled": udp_enabled, "outbound_proxy": outbound_proxy, "outbound_proxy_has_pass": bool(outbound_proxy_pass), "mtproto_variant": mtproto_variant, "mtproto_domain": mtproto_domain, "webproxy_token": _web_token, "ss_method": ss_method, "ss_psk": ss_psk, "vmess_security": vmess_security, "uid": uid, "proxy_username": _proxy_user, "proxy_password": _proxy_pw}
     log_event("Inbound", f"Created inbound {label} ({uid})")
-    domain = get_domain(request)
     _port_ok, _port_detail = await _probe_and_provision_if_needed(LINKS.get(uid), domain)
     if _port_ok is not None:
         link_data["port_public_reachable"] = _port_ok
@@ -10884,6 +11069,48 @@ async def create_link(request: Request, _=Depends(require_auth)):
     return _create_response
 
 
+def _link_extra_for_build(row):
+    allow_insecure = bool(row.get("allow_insecure", False))
+    udp_enabled = bool(row.get("udp_enabled", True))
+    return {
+        "custom_path": row.get("custom_path", ""),
+        "custom_sni": row.get("custom_sni", ""),
+        "custom_host": row.get("custom_host", ""),
+        "custom_fp": row.get("custom_fp", "chrome"),
+        "fragment": row.get("fragment", ""),
+        "tfo": row.get("tfo", False),
+        "ech_enabled": row.get("ech_enabled", False),
+        "ech_sni": row.get("ech_sni", ""),
+        "ech_doh": row.get("ech_doh", ""),
+        "ech_preset": row.get("ech_preset", ""),
+        "profile": row.get("profile", "default"),
+        "fragment_mode": row.get("fragment_mode", "off"),
+        "fragment_length": row.get("fragment_length", "100-200"),
+        "fragment_interval": row.get("fragment_interval", "10-20"),
+        "allow_insecure": allow_insecure,
+        "random_path": row.get("random_path", False),
+        "enable_ipv6": row.get("enable_ipv6", True),
+        "smux_enabled": row.get("smux_enabled", False),
+        "ip_limit": row.get("ip_limit", 0),
+        "protocol": row.get("protocol", "vless-ws"),
+        "fingerprint": row.get("fingerprint", "chrome"),
+        "alpn": row.get("alpn", ""),
+        "port": row.get("port", 443),
+        "udp_enabled": udp_enabled,
+        "outbound_mode": row.get("outbound_mode", "auto"),
+        "gaming_profile": row.get("gaming_profile", "off"),
+        "ss_method": row.get("ss_method", "2022-blake3-aes-256-gcm"),
+        "ss_psk": row.get("ss_psk", ""),
+        "vmess_security": row.get("vmess_security", "auto") or "auto",
+        "owner_user_id": row.get("owner_user_id", ""),
+        "outbound_proxy": row.get("outbound_proxy", ""),
+        "outbound_proxy_has_pass": bool(row.get("outbound_proxy_pass", "")),
+        "mtproto_variant": row.get("mtproto_variant", "dd") or "dd",
+        "mtproto_domain": row.get("mtproto_domain", "www.google.com") or "www.google.com",
+        "webproxy_token": row.get("webproxy_token", "") or ""
+    }
+
+
 @app.get("/api/links")
 async def list_links(request: Request, _=Depends(require_auth)):
     await refresh_proxy_listener_status()
@@ -10909,43 +11136,7 @@ async def list_links(request: Request, _=Depends(require_auth)):
         uid = row["uid"]
         allow_insecure = bool(row.get("allow_insecure", False))
         udp_enabled = bool(row.get("udp_enabled", True))
-        extra = {
-            "custom_path": row.get("custom_path", ""),
-            "custom_sni": row.get("custom_sni", ""),
-            "custom_host": row.get("custom_host", ""),
-            "custom_fp": row.get("custom_fp", "chrome"),
-            "fragment": row.get("fragment", ""),
-            "tfo": row.get("tfo", False),
-            "ech_enabled": row.get("ech_enabled", False),
-            "ech_sni": row.get("ech_sni", ""),
-            "ech_doh": row.get("ech_doh", ""),
-            "ech_preset": row.get("ech_preset", ""),
-            "profile": row.get("profile", "default"),
-            "fragment_mode": row.get("fragment_mode", "off"),
-            "fragment_length": row.get("fragment_length", "100-200"),
-            "fragment_interval": row.get("fragment_interval", "10-20"),
-            "allow_insecure": allow_insecure,
-            "random_path": row.get("random_path", False),
-            "enable_ipv6": row.get("enable_ipv6", True),
-            "smux_enabled": row.get("smux_enabled", False),
-            "ip_limit": row.get("ip_limit", 0),
-            "protocol": row.get("protocol", "vless-ws"),
-            "fingerprint": row.get("fingerprint", "chrome"),
-            "alpn": row.get("alpn", ""),
-            "port": row.get("port", 443),
-            "udp_enabled": udp_enabled,
-            "outbound_mode": row.get("outbound_mode", "auto"),
-            "gaming_profile": row.get("gaming_profile", "off"),
-            "ss_method": row.get("ss_method", "2022-blake3-aes-256-gcm"),
-            "ss_psk": row.get("ss_psk", ""),
-            "vmess_security": row.get("vmess_security", "auto") or "auto",
-            "owner_user_id": row.get("owner_user_id", ""),
-            "outbound_proxy": row.get("outbound_proxy", ""),
-            "outbound_proxy_has_pass": bool(row.get("outbound_proxy_pass", "")),
-            "mtproto_variant": row.get("mtproto_variant", "dd") or "dd",
-            "mtproto_domain": row.get("mtproto_domain", "www.google.com") or "www.google.com",
-            "webproxy_token": row.get("webproxy_token", "") or ""
-        }
+        extra = _link_extra_for_build(row)
         row_link = _safe_protocol_link(uid, remark=f"SulgX-{row['label']}", extra=extra, server_domain=domain)
         live_unflushed = _live_proxy_unflushed_bytes(uid)
         result.append({
@@ -10959,8 +11150,8 @@ async def list_links(request: Request, _=Depends(require_auth)):
             "created_at": row["created_at"],
             "expires_at": row.get("expires_at"),
             "custom_path": extra["custom_path"],
-            "custom_sni": extra["custom_sni"],
-            "custom_host": extra["custom_host"],
+            "custom_sni": extra["custom_sni"] if not _is_placeholder_host(extra["custom_sni"]) else "",
+            "custom_host": extra["custom_host"] if not _is_placeholder_host(extra["custom_host"]) else "",
             "custom_fp": extra["custom_fp"],
             "color": row.get("color", "#3b82f6"),
             "flag": row.get("flag", ""),
@@ -11509,7 +11700,7 @@ def active_sessions_snapshot():
         down = int(info.get("bytes_down", 0) or 0)
         up_bps, down_bps, _ACTIVE_LAST[cid] = _snapshot_bps(_ACTIVE_LAST.get(cid), now, up, down)
         limit = int(link.get("limit_bytes", 0) or 0) if link else 0
-        used = int(link.get("used_bytes", 0) or 0) if link else 0
+        used = _effective_used_bytes(link) if link else 0
         owner = (link.get("owner_user_id") or "") if link else ""
         out.append({
             "conn_id": cid,
@@ -11532,11 +11723,11 @@ def active_sessions_snapshot():
             "destination": info.get("destination", ""),
             "dest_host": info.get("dest_host", ""),
             "dest_port": info.get("dest_port", 0),
-            "quota_remaining": (limit - used) if limit > 0 else None,
+            "quota_remaining": _quota_remaining_bytes(link) if link else None,
             "limit_bytes": limit,
             "used_bytes": used,
             "link_used_bytes": used,
-            "unflushed_bytes": 0,
+            "unflushed_bytes": _live_proxy_unflushed_bytes(uid) if link else 0,
             "total_bps": 0,
             "max_connections": int(link.get("max_connections", 0) or 0) if link else 0,
             "link_sessions": 0,
@@ -11668,7 +11859,7 @@ def active_sessions_snapshot():
             _ACTIVE_LAST[sid] = (now, _share_up, _share_down)
             link = _wlink
             limit = int(link.get("limit_bytes", 0) or 0) if link else 0
-            used = int(link.get("used_bytes", 0) or 0) if link else 0
+            used = _effective_used_bytes(link) if link else 0
             web_fallback = bool(_TELEMT_WEB_FALLBACK.get("active"))
             web_in_up = int(_TELEMT_WEB_FALLBACK.get("runtime_up") or 0) if web_fallback else 0
             web_in_down = int(_TELEMT_WEB_FALLBACK.get("runtime_down") or 0) if web_fallback else 0
@@ -11709,11 +11900,11 @@ def active_sessions_snapshot():
                 "destination": s.get("destination", ""),
                 "dest_host": s.get("dest_host", ""),
                 "dest_port": s.get("dest_port", 0),
-                "quota_remaining": (limit - used) if limit > 0 else None,
+                "quota_remaining": _quota_remaining_bytes(link),
                 "limit_bytes": limit,
                 "used_bytes": used,
                 "link_used_bytes": used,
-                "unflushed_bytes": 0,
+                "unflushed_bytes": _live_proxy_unflushed_bytes(_wuid),
                 "total_bps": _share_up_bps + _share_down_bps,
                 "bytes_flushed": 0,
                 "aggregate_count_only": _web_count_only,
@@ -11881,7 +12072,7 @@ def _aggregate_active_users(rows):
                 entry["client_ips"].append(ip)
     for group in grouped.values():
         limit = int(group.get("limit_bytes") or 0)
-        group["quota_remaining"] = (limit - int(group.get("link_used_bytes") or 0)) if limit > 0 else None
+        group["quota_remaining"] = _quota_remaining_bytes({"uid": group.get("uid", ""), "used_bytes": group.get("link_used_bytes") or 0}) if limit > 0 else None
         group["device_count"] = len(group.get("client_ips") or [])
     return [grouped[key] for key in order]
 
@@ -11951,6 +12142,10 @@ async def export_links(_=Depends(require_auth)):
         item["webproxy_secret_set"] = bool(link.get("webproxy_secret_enc"))
         item["outbound_proxy_pass"] = ""
         item["outbound_proxy_pass_set"] = bool(link.get("outbound_proxy_pass"))
+        if _is_placeholder_host(item.get("custom_sni", "")):
+            item["custom_sni"] = ""
+        if _is_placeholder_host(item.get("custom_host", "")):
+            item["custom_host"] = ""
         clean_links.append(item)
     return JSONResponse(content=clean_links)
 
@@ -11994,7 +12189,15 @@ async def import_links(request: Request, _=Depends(require_auth)):
         expires_at = item.get("expires_at")
         custom_path = item.get("custom_path", "")
         custom_sni = item.get("custom_sni", "")
+        if _is_example_domain(custom_sni):
+            custom_sni = ""
+        if _is_placeholder_host(custom_sni):
+            custom_sni = ""
         custom_host = item.get("custom_host", "")
+        if _is_example_domain(custom_host):
+            custom_host = ""
+        if _is_placeholder_host(custom_host):
+            custom_host = ""
         custom_fp = item.get("custom_fp", "chrome")
         color = item.get("color", "#3b82f6")
         flag = item.get("flag", "")
@@ -12030,11 +12233,11 @@ async def import_links(request: Request, _=Depends(require_auth)):
         xray_dns_mode = item.get("xray_dns_mode", "direct")
         if xray_dns_mode not in ("doh", "fakedns", "direct"):
             xray_dns_mode = "direct"
-        xray_blocked_domains = ",".join(parse_domain_list(item.get("xray_blocked_domains", "")))
+        xray_blocked_domains = ",".join(_strip_example_domains(item.get("xray_blocked_domains", "")))
         profile = item.get("profile", "default") if item.get("profile", "default") in RESTRICTION_PROFILES else "default"
         ech_preset = item.get("ech_preset", "") if (item.get("ech_preset", "") in ECH_PRESET_IDS or item.get("ech_preset", "") == "custom") else ""
         xray_doh_url = item.get("xray_doh_url", "")
-        xray_allowed_domains = item.get("xray_allowed_domains", "")
+        xray_allowed_domains = ",".join(_strip_example_domains(item.get("xray_allowed_domains", "")))
         udp_enabled = 1 if item.get("udp_enabled", True) else 0
         outbound_mode = item.get("outbound_mode", "auto")
         if outbound_mode not in OUTBOUND_MODES:
@@ -12381,7 +12584,13 @@ async def toggle_link(uid: str, request: Request, _=Depends(require_auth)):
     if "xray_dns_mode" in body and body["xray_dns_mode"] not in ("doh", "fakedns", "direct"):
         raise HTTPException(status_code=400, detail="Invalid xray_dns_mode")
     if "xray_blocked_domains" in body:
-        body["xray_blocked_domains"] = ",".join(parse_domain_list(body["xray_blocked_domains"]))
+        body["xray_blocked_domains"] = ",".join(_strip_example_domains(body["xray_blocked_domains"]))
+    if "xray_allowed_domains" in body:
+        body["xray_allowed_domains"] = ",".join(_strip_example_domains(body["xray_allowed_domains"]))
+    if "custom_sni" in body and _is_example_domain(body["custom_sni"]):
+        body["custom_sni"] = ""
+    if "custom_host" in body and _is_example_domain(body["custom_host"]):
+        body["custom_host"] = ""
     if "ech_preset" in body:
         _patch_ech = ech_preset_by_id(body["ech_preset"])
         if _patch_ech is not None:
@@ -12706,6 +12915,12 @@ async def clone_link(uid: str, _=Depends(require_auth)):
             new_uid = str(uuid_lib.uuid4())
         new_link = dict(link)
         new_link["uid"] = new_uid
+        if _is_example_domain(new_link.get("custom_sni")):
+            new_link["custom_sni"] = ""
+        if _is_example_domain(new_link.get("custom_host")):
+            new_link["custom_host"] = ""
+        new_link["xray_allowed_domains"] = ",".join(_strip_example_domains(new_link.get("xray_allowed_domains", "")))
+        new_link["xray_blocked_domains"] = ",".join(_strip_example_domains(new_link.get("xray_blocked_domains", "")))
         if new_link.get("protocol") == "webproxy":
             new_link["webproxy_token"] = _webproxy_new_token()
             new_link["webproxy_secret_enc"] = encrypt_proxy_password(_webproxy_new_secret_hex())
@@ -13283,9 +13498,79 @@ async def get_link_effective_params(uid: str, request: Request, _=Depends(requir
     params = effective_restriction_params(link)
     params["fragment_finalmask"] = build_finalmask_fragment(link)
     params["effective_path"] = get_effective_path(link)
-    params["effective_host"] = link.get("custom_host", "").strip() or get_domain(request)
-    params["effective_sni"] = link.get("custom_sni", "").strip() or get_domain(request)
+    params["effective_host"] = _effective_host_for_link(link, get_domain(request))
+    params["effective_sni"] = _effective_sni_for_link(link, get_domain(request))
     return params
+
+@app.post("/api/links/{uid}/preview-link")
+async def preview_link(uid: str, request: Request, _=Depends(require_auth)):
+    body = await request.json()
+    if not isinstance(body, dict):
+        body = {}
+    async with LINKS_LOCK:
+        stored = LINKS.get(uid)
+        if not stored:
+            raise HTTPException(status_code=404, detail="link not found")
+        candidate = dict(stored)
+    preview_body = dict(body)
+    preview_body.pop("fragment_mode", None)
+    if "ss_method" in preview_body:
+        _preview_ss = normalize_ss_method(preview_body["ss_method"])
+        if _preview_ss is None:
+            raise HTTPException(status_code=400, detail="Invalid ss_method")
+        preview_body["ss_method"] = _preview_ss
+    validate_patch_protocol_fields(candidate, preview_body)
+    if "protocol" in preview_body and preview_body["protocol"] not in VALID_PROTOCOLS:
+        raise HTTPException(status_code=400, detail="Invalid protocol")
+    if "vmess_security" in preview_body and str(preview_body["vmess_security"]).strip() not in VMESS_SECURITY_METHODS:
+        raise HTTPException(status_code=400, detail="Invalid vmess_security")
+    if "profile" in preview_body and preview_body["profile"] == "normal":
+        preview_body["profile"] = "default"
+    if "profile" in preview_body and preview_body["profile"] not in RESTRICTION_PROFILES:
+        raise HTTPException(status_code=400, detail="Invalid profile")
+    if "ech_preset" in preview_body:
+        _preview_ech = ech_preset_by_id(preview_body["ech_preset"])
+        if _preview_ech is not None:
+            preview_body["ech_enabled"] = True
+            preview_body["ech_sni"] = _preview_ech["sni"]
+            preview_body["ech_doh"] = _preview_ech["doh"]
+    if "gaming_profile" in preview_body:
+        _preview_preset = {"fragment_mode": preview_body.get("fragment_mode", candidate.get("fragment_mode", "off")), "tfo": preview_body.get("tfo", candidate.get("tfo", 0)), "smux_enabled": preview_body.get("smux_enabled", candidate.get("smux_enabled", 0)), "udp_enabled": preview_body.get("udp_enabled", candidate.get("udp_enabled", 1)), "fragment": preview_body.get("fragment", candidate.get("fragment", ""))}
+        _preview_preset = apply_gaming_profile(_preview_preset, preview_body["gaming_profile"], set(preview_body.keys()))
+        for _preview_k, _preview_v in _preview_preset.items():
+            if _preview_k not in preview_body:
+                preview_body[_preview_k] = _preview_v
+    if "profile" in preview_body:
+        _preview_rbase = {"fragment_mode": preview_body.get("fragment_mode", candidate.get("fragment_mode", "off")), "fragment": preview_body.get("fragment", candidate.get("fragment", "")), "fragment_length": preview_body.get("fragment_length", candidate.get("fragment_length", "100-200")), "fragment_interval": preview_body.get("fragment_interval", candidate.get("fragment_interval", "10-20")), "fingerprint": preview_body.get("fingerprint", candidate.get("fingerprint", "chrome")), "alpn": preview_body.get("alpn", candidate.get("alpn", "")), "ech_enabled": preview_body.get("ech_enabled", candidate.get("ech_enabled", 0)), "ech_sni": preview_body.get("ech_sni", candidate.get("ech_sni", "")), "ech_doh": preview_body.get("ech_doh", candidate.get("ech_doh", "")), "ech_preset": preview_body.get("ech_preset", candidate.get("ech_preset", "")), "random_path": preview_body.get("random_path", candidate.get("random_path", 0)), "tfo": preview_body.get("tfo", candidate.get("tfo", 0)), "udp_enabled": preview_body.get("udp_enabled", candidate.get("udp_enabled", 1)), "enable_ipv6": preview_body.get("enable_ipv6", candidate.get("enable_ipv6", 1)), "xray_dns_mode": preview_body.get("xray_dns_mode", candidate.get("xray_dns_mode", "direct"))}
+        _preview_force = preview_body["profile"] != "custom"
+        _preview_rbase = apply_restriction_profile(_preview_rbase, preview_body["profile"], set(preview_body.keys()), force=_preview_force)
+        for _preview_k, _preview_v in _preview_rbase.items():
+            if _preview_force or _preview_k not in preview_body:
+                preview_body[_preview_k] = _preview_v
+        if _preview_force:
+            preview_body["custom_fp"] = preview_body["fingerprint"]
+    _preview_proto = preview_body.get("protocol") or candidate.get("protocol", "")
+    if _preview_proto in WS_PROTOCOLS or _preview_proto.startswith("xhttp-"):
+        preview_body["port"] = _test_public_address(request)[3]
+    if "protocol" in preview_body and preview_body["protocol"] in PROXY_PROTOCOLS and "port" not in preview_body:
+        try:
+            _preview_kept = int(candidate.get("port") or 0)
+        except (TypeError, ValueError):
+            _preview_kept = 0
+        preview_body["port"] = _preview_kept if _preview_kept else int(PROXY_DEFAULT_PORTS.get(preview_body["protocol"], 443))
+    for _preview_key in ("label", "custom_path", "custom_sni", "custom_host", "custom_fp", "fingerprint", "alpn", "fragment_mode", "fragment_length", "fragment_interval", "tfo", "ech_enabled", "ech_sni", "ech_doh", "ech_preset", "allow_insecure", "random_path", "udp_enabled", "protocol", "mtproto_variant", "mtproto_domain", "webproxy_token", "webproxy_secret_enc", "ss_method", "ss_psk", "vmess_security", "profile", "gaming_profile"):
+        if _preview_key in preview_body:
+            candidate[_preview_key] = preview_body[_preview_key]
+    if "fragment" in preview_body:
+        candidate["fragment"] = normalize_fragment_value(str(preview_body["fragment"]).strip()[:50], preview_body.get("fragment_length", candidate.get("fragment_length", "100-200")))
+    if "port" in preview_body:
+        try:
+            candidate["port"] = int(preview_body["port"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid value for port")
+    extra = _link_extra_for_build(candidate)
+    link = _safe_protocol_link(uid, remark="SulgX-" + str(candidate.get("label", "")), extra=extra, server_domain=get_domain(request))
+    return {"link": link}
 
 @app.get("/dns-query")
 @app.post("/dns-query")
@@ -13625,13 +13910,13 @@ async def user_dashboard(uid: str, request: Request):
     expires = parse_expires_at(link.get("expires_at"))
     if expires and expires < datetime.now(UTC):
         raise HTTPException(status_code=403, detail="User expired")
-    quota_exceeded = link.get("limit_bytes") > 0 and link["used_bytes"] >= link["limit_bytes"]
+    used = _effective_used_bytes(link)
+    quota_exceeded = link.get("limit_bytes") > 0 and used >= link["limit_bytes"]
     status_html = '<span class="status"><span class="status-dot warn"></span><span data-en="Quota Exceeded" data-fa="سهمیه تمام شد">Quota Exceeded</span></span>' if quota_exceeded else '<span class="status"><span class="status-dot ok"></span><span data-en="Active" data-fa="فعال">Active</span></span>' 
-    used = link["used_bytes"]
     limit = link["limit_bytes"]
     usage_percent = 0 if limit == 0 else min(100, round(used / limit * 100, 1))
     usage_bar_class = "err" if usage_percent >= 95 else ("warn" if usage_percent >= 80 else "")
-    remaining = (limit - used) if limit > 0 else None
+    remaining = _quota_remaining_bytes(link)
     remaining_str = "∞" if remaining is None else _fmt_bytes(max(0, remaining))
     is_proxy_link = (link.get("protocol") or "") in PROXY_PROTOCOLS
     copy_label_en = "Copy Proxy Link" if is_proxy_link else "Copy VLESS"
@@ -14182,7 +14467,7 @@ async def user_subscription(uid: str, request: Request):
         raise HTTPException(status_code=403, detail="link expired")
 
     status = "active"
-    if link.get("limit_bytes") > 0 and link["used_bytes"] >= link["limit_bytes"]:
+    if link.get("limit_bytes") > 0 and _effective_used_bytes(link) >= link["limit_bytes"]:
         status = "quota_exceeded"
     elif expires and expires < datetime.now(UTC):
         status = "expired"
@@ -14255,7 +14540,7 @@ async def user_subscription(uid: str, request: Request):
     if STEALTH_MODE or SUB_FILENAME:
         filename = SUB_FILENAME if SUB_FILENAME else "update.txt"
     else:
-        usage_str = f"{_fmt_bytes(link['used_bytes'])}" if link['limit_bytes'] == 0 else f"{_fmt_bytes(link['used_bytes'])} of {_fmt_bytes(link['limit_bytes'])}"
+        usage_str = f"{_fmt_bytes(_effective_used_bytes(link))}" if link['limit_bytes'] == 0 else f"{_fmt_bytes(_effective_used_bytes(link))} of {_fmt_bytes(link['limit_bytes'])}"
         expiry_str = "Unlimited" if not link.get("expires_at") else f"{int(seconds_until_expiry(link['expires_at']) / 86400)}d left" if seconds_until_expiry(link['expires_at']) else "Expired"
         filename = f"{link['label']} - {usage_str} - {expiry_str}.txt"
         filename = re.sub(r'[\\/*?:"<>|]', "_", filename)
@@ -14264,7 +14549,7 @@ async def user_subscription(uid: str, request: Request):
         "Content-Type": "text/plain; charset=utf-8",
         "Content-Disposition": f'attachment; filename="{filename}"',
         "profile-update-interval": str(SUB_UPDATE_INTERVAL),
-        "subscription-userinfo": f"upload={link['used_bytes']}; download=0; total={total_bytes}; expire={expire_ts}",
+        "subscription-userinfo": f"upload={_effective_used_bytes(link)}; download=0; total={total_bytes}; expire={expire_ts}",
         "X-Status": status,
     }
 
@@ -14337,6 +14622,8 @@ async def clash_subscription(uid: str, request: Request):
     domain = get_domain(request)
     if (link.get("protocol") or "") in PROXY_PROTOCOLS:
         return _proxy_clash_response(link, domain)
+    _emit_sni = _effective_sni_for_link(link, domain)
+    _emit_host = _effective_host_for_link(link, domain)
     ip_profile_id = link.get("ip_profile_id")
     address_entries = []
 
@@ -14375,8 +14662,7 @@ async def clash_subscription(uid: str, request: Request):
         if '/' in entry["address"]:
             entry["address"] = entry["address"].split('/')[0]
 
-    if not address_entries:
-        address_entries = [{"address": domain, "flag": "", "name": "", "sort_number": 0}]
+    address_entries = _sanitize_address_entries(address_entries, domain)
 
     naming_mode = link.get("naming_mode", "default")
     tfo = link.get("tfo", False)
@@ -14394,9 +14680,8 @@ async def clash_subscription(uid: str, request: Request):
 
     dns_mode = link.get("xray_dns_mode", "direct")
     doh_url = resolve_doh_url_for_link(link)
-    allowed_domains_str = link.get("xray_allowed_domains", "")
-    allowed_domains = [d.strip() for d in allowed_domains_str.split(",") if d.strip()]
-    blocked_domains = parse_domain_list(link.get("xray_blocked_domains", ""))
+    allowed_domains = _strip_example_domains(link.get("xray_allowed_domains", ""))
+    blocked_domains = _strip_example_domains(link.get("xray_blocked_domains", ""))
 
     proto = link.get("protocol", "vless-ws")
     if proto == "vless-ws":
@@ -14449,7 +14734,7 @@ async def clash_subscription(uid: str, request: Request):
             "port": port,
             "uuid": uid,
             "tls": True,
-            "sni": link.get("custom_sni") or domain,
+            "sni": _emit_sni,
             "skip-cert-verify": allow_insecure,
             "udp": udp_enabled and proto != "ss-ws" and not proto.startswith("xhttp-")
         }
@@ -14460,7 +14745,7 @@ async def clash_subscription(uid: str, request: Request):
             proxy["network"] = "ws"
             proxy["ws-opts"] = {
                 "path": path,
-                "headers": {"Host": link.get("custom_host") or domain}
+                "headers": {"Host": _emit_host}
             }
         elif network_type == "xhttp":
             xhttp_base = link.get("custom_path") or DEFAULT_XHTTP_PATH
@@ -14474,8 +14759,8 @@ async def clash_subscription(uid: str, request: Request):
             proxy["xhttp-opts"] = {
                 "path": xhttp_path,
                 "mode": xhttp_mode,
-                "host": link.get("custom_host") or domain,
-                "headers": {"Host": link.get("custom_host") or domain}
+                "host": _emit_host,
+                "headers": {"Host": _emit_host}
             }
 
         if fingerprint:
@@ -14483,9 +14768,8 @@ async def clash_subscription(uid: str, request: Request):
         if alpn:
             proxy["alpn"] = [a.strip() for a in str(alpn).split(",") if a.strip()]
 
-        custom_host = link.get("custom_host")
-        if custom_host and custom_host != domain:
-            proxy["servername"] = custom_host
+        if _emit_host != domain:
+            proxy["servername"] = _emit_host
         if tfo:
             proxy["tfo"] = True
         if link.get("fragment") and proto != "ss-ws":
@@ -14509,7 +14793,7 @@ async def clash_subscription(uid: str, request: Request):
             proxy["cipher"] = ss_client_method(link.get("ss_method", "2022-blake3-aes-256-gcm"))
             proxy["password"] = ss_password_for_client(link, proxy["cipher"])
             proxy["plugin"] = "v2ray-plugin"
-            proxy["plugin-opts"] = {"mode": "websocket", "host": link.get("custom_host") or domain, "path": path, "tls": True, "mux": False}
+            proxy["plugin-opts"] = {"mode": "websocket", "host": _emit_host, "path": path, "tls": True, "mux": False}
             proxy.pop("uuid", None)
             proxy.pop("packet-encoding", None)
             proxy.pop("ws-opts", None)
@@ -14615,6 +14899,8 @@ async def singbox_subscription(uid: str, request: Request):
     domain = get_domain(request)
     if (link.get("protocol") or "") in PROXY_PROTOCOLS:
         return _proxy_singbox_response(link, domain)
+    _emit_sni = _effective_sni_for_link(link, domain)
+    _emit_host = _effective_host_for_link(link, domain)
     if (link.get("protocol") or "").startswith("xhttp-"):
         raise HTTPException(status_code=422, detail="Sing-box has no XHTTP transport in any upstream version, use the vless:// link, the Clash subscription (mihomo 1.19.22 or newer) or the Xray config instead")
     ip_profile_id = link.get("ip_profile_id")
@@ -14655,8 +14941,7 @@ async def singbox_subscription(uid: str, request: Request):
         if '/' in entry["address"]:
             entry["address"] = entry["address"].split('/')[0]
 
-    if not address_entries:
-        address_entries = [{"address": domain, "flag": "", "name": "", "sort_number": 0}]
+    address_entries = _sanitize_address_entries(address_entries, domain)
 
     naming_mode = link.get("naming_mode", "default")
     tfo = link.get("tfo", False)
@@ -14674,9 +14959,8 @@ async def singbox_subscription(uid: str, request: Request):
 
     dns_mode = link.get("xray_dns_mode", "direct")
     doh_url = resolve_doh_url_for_link(link)
-    allowed_domains_str = link.get("xray_allowed_domains", "")
-    allowed_domains = [d.strip() for d in allowed_domains_str.split(",") if d.strip()]
-    blocked_domains = parse_domain_list(link.get("xray_blocked_domains", ""))
+    allowed_domains = _strip_example_domains(link.get("xray_allowed_domains", ""))
+    blocked_domains = _strip_example_domains(link.get("xray_blocked_domains", ""))
 
     proto = link.get("protocol", "vless-ws")
     if proto == "vless-ws":
@@ -14714,7 +14998,7 @@ async def singbox_subscription(uid: str, request: Request):
             "uuid": uid,
             "tls": {
                 "enabled": True,
-                "server_name": link.get("custom_sni") or domain,
+                "server_name": _emit_sni,
                 "insecure": allow_insecure,
             },
             "transport": {}
@@ -14725,7 +15009,7 @@ async def singbox_subscription(uid: str, request: Request):
         if network_type == "ws":
             proxy["transport"]["type"] = "ws"
             proxy["transport"]["path"] = path
-            proxy["transport"]["headers"] = {"Host": link.get("custom_host") or domain}
+            proxy["transport"]["headers"] = {"Host": _emit_host}
         elif network_type == "xhttp":
             xhttp_base = link.get("custom_path") or DEFAULT_XHTTP_PATH
             if not xhttp_base.startswith("/"):
@@ -14737,7 +15021,7 @@ async def singbox_subscription(uid: str, request: Request):
             proxy["transport"]["type"] = "xhttp"
             proxy["transport"]["mode"] = xhttp_mode
             proxy["transport"]["path"] = xhttp_path
-            proxy["transport"]["host"] = link.get("custom_host") or domain
+            proxy["transport"]["host"] = _emit_host
 
         if fingerprint:
             proxy["tls"]["utls"] = {"enabled": True, "fingerprint": fingerprint}
@@ -14765,7 +15049,7 @@ async def singbox_subscription(uid: str, request: Request):
             proxy["method"] = ss_client_method(link.get("ss_method", "2022-blake3-aes-256-gcm"))
             proxy["password"] = ss_password_for_client(link, link.get("ss_method", "2022-blake3-aes-256-gcm"))
             proxy["plugin"] = "v2ray-plugin"
-            proxy["plugin_opts"] = "mode=websocket;host=" + (link.get("custom_host") or domain) + ";path=" + path + ";tls;mux=0"
+            proxy["plugin_opts"] = "mode=websocket;host=" + _emit_host + ";path=" + path + ";tls;mux=0"
             proxy.pop("uuid", None)
             proxy.pop("packet_encoding", None)
             proxy.pop("tls", None)
@@ -14954,7 +15238,7 @@ def parse_address_entry(entry: str) -> dict:
 
 
 async def generate_subscription_content(link: dict, uid: str, addresses: list, extra: dict = None, status: str = "active", server_domain: str = None) -> str:
-    used = link["used_bytes"]; limit = link["limit_bytes"]
+    used = _effective_used_bytes(link); limit = link["limit_bytes"]
     usage_str = f"{_fmt_bytes(used)} / ∞" if limit == 0 else f"{_fmt_bytes(used)} / {_fmt_bytes(limit)}"
     secs_left = seconds_until_expiry(link.get("expires_at"))
     expiry_str = "∞" if secs_left is None else ("Expired" if secs_left == 0 else f"{int(secs_left / 86400)} Days Left")
@@ -15001,12 +15285,14 @@ async def generate_subscription_content(link: dict, uid: str, addresses: list, e
     for entry in address_entries:
         if '/' in entry["address"]:
             entry["address"] = entry["address"].split('/')[0]
+    if address_entries:
+        address_entries = _sanitize_address_entries(address_entries, server_domain or get_domain())
 
     if (link.get("protocol") or "") in PROXY_PROTOCOLS:
         proxy_link = generate_protocol_link(uid, remark=full_remark, extra=extra, server_domain=server_domain)
         server_link = generate_protocol_link(uid, remark="This Service is Free", extra=extra, server_domain=server_domain)
         return "\n".join([x for x in [proxy_link, server_link] if x])
-    status_node = generate_protocol_link(uid, remark=full_remark, address="0.0.0.0", extra=extra, server_domain=server_domain)
+    status_node = generate_protocol_link(uid, remark=full_remark, extra=extra, server_domain=server_domain)
     server_node = generate_protocol_link(uid, remark=f"{flag_emoji}This Service is Free" if flag_emoji else "This Service is Free", extra=extra, server_domain=server_domain)
     links = [status_node, server_node]
 
@@ -20261,7 +20547,7 @@ body[dir="rtl"] .row-act-grid{flex-direction:row}
 </a>
 <div class="sx-side-foot"><span><span class="sx-dot"></span>SulgX Panel</span></div>
 </aside>
-<div class="sx-backdrop" onclick="toggleSxNav()"></div>
+<div class="sx-backdrop" onclick="closeSxNav()"></div>
 
   <header class="header">
     <div class="header-inner">
@@ -20427,7 +20713,7 @@ body[dir="rtl"] .row-act-grid{flex-direction:row}
 </div>
 <div class="card" style="margin-top:20px;">
   <div class="card-hd"><span style="display:inline-flex;align-items:center;gap:8px;"><span class="ic" style="--ic:18px" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></span><span class="card-title" data-en="Inbounds & Outbounds" data-fa="ورودی‌ها و خروجی‌ها">Inbounds &amp; Outbounds</span></span><button class="btn btn-outline btn-sm" onclick="refreshInbOutCard(this)"><span class="ic" style="--ic:16px" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></span><span data-en="Refresh" data-fa="بروزرسانی">Refresh</span></button></div>
-  <div id="inb-out-body" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;min-width:0;" data-en="Loading…" data-fa="در حال بارگیری…">Loading…</div>
+  <div id="inb-out-body" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;min-width:0;">Loading…</div>
   <div id="inb-out-health" style="margin-top:10px;"></div>
 </div>
       <div class="card" style="padding:10px 14px;margin-top:20px;font-size:0.85rem;line-height:1.7;">
@@ -20849,8 +21135,8 @@ example.com
         </div>
         <div id="aeff-summary" style="color:var(--text-2);font-size:0.85rem;border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:12px;white-space:pre-wrap;"></div>
         <div class="fg" data-adv="path"><label class="fl"><span class="ic" style="--ic:14px" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg></span> <span data-en="Path" data-fa="مسیر">Path</span></label><input class="fi" id="ap" placeholder="/ws/{uid}"></div>
-        <div class="fg" data-adv="sni"><label class="fl"><span class="ic" style="--ic:14px" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg></span> <span data-en="SNI" data-fa="SNI">SNI</span></label><input class="fi" id="asni" placeholder="example.com"></div>
-        <div class="fg" data-adv="host"><label class="fl"><span class="ic" style="--ic:14px" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg></span> <span data-en="Host" data-fa="هاست">Host</span></label><input class="fi" id="ahost" placeholder="example.com"></div>
+        <div class="fg" data-adv="sni"><label class="fl"><span class="ic" style="--ic:14px" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg></span> <span data-en="SNI" data-fa="SNI">SNI</span></label><input class="fi" id="asni"></div>
+        <div class="fg" data-adv="host"><label class="fl"><span class="ic" style="--ic:14px" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg></span> <span data-en="Host" data-fa="هاست">Host</span></label><input class="fi" id="ahost"></div>
         <div class="fg" data-adv="fingerprint"><label class="fl"><span class="ic" style="--ic:14px" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg></span> <span data-en="Fingerprint" data-fa="اثرانگشت">Fingerprint</span></label>
           <select class="fs" id="afingerprint-sel" onchange="toggleFingerprintCustom('create')">
     <option value="none" data-en="None / Disable" data-fa="هیچ‌کدام / غیرفعال">None / Disable</option>
@@ -21480,6 +21766,9 @@ const i18n = {
     protocols: 'Protocols',
     linksBtn: 'Links',
     listenerDisabled: '(listener disabled)',
+    hostLimited: '(cannot run on this host)',
+    hostLimitedNote: 'cannot run on this host — no working link',
+    proxyHostLimited: 'Cannot run on this host: ',
     nameRequired: 'Name required',
     noAddresses: 'No addresses',
     noAddrsInFile: 'No addresses found in file',
@@ -21699,6 +21988,9 @@ const i18n = {
     protocols: 'پروتکل‌ها',
     linksBtn: 'لینک‌ها',
     listenerDisabled: '(شنونده غیرفعال)',
+    hostLimited: '(روی این هاست کار نمی‌کند)',
+    hostLimitedNote: 'روی این هاست کار نمی‌کند — لینک سالمی وجود ندارد',
+    proxyHostLimited: 'روی این هاست کار نمی‌کند: ',
     nameRequired: 'نام الزامی است',
     noAddresses: 'آدرسی نیست',
     noAddrsInFile: 'در فایل آدرسی یافت نشد',
@@ -21914,6 +22206,9 @@ const stealth_i18n = {
     protocols: 'Protocols',
     linksBtn: 'Links',
     listenerDisabled: '(listener disabled)',
+    hostLimited: '(cannot run on this host)',
+    hostLimitedNote: 'cannot run on this host — no working link',
+    proxyHostLimited: 'Cannot run on this host: ',
     nameRequired: 'Name required',
     noAddresses: 'No addresses',
     noAddrsInFile: 'No addresses found in file',
@@ -22054,6 +22349,9 @@ const stealth_i18n = {
     protocols: 'پروتکل‌ها',
     linksBtn: 'لینک‌ها',
     listenerDisabled: '(شنونده غیرفعال)',
+    hostLimited: '(روی این هاست کار نمی‌کند)',
+    hostLimitedNote: 'روی این هاست کار نمی‌کند — لینک سالمی وجود ندارد',
+    proxyHostLimited: 'روی این هاست کار نمی‌کند: ',
     nameRequired: 'نام الزامی است',
     noAddresses: 'آدرسی نیست',
     noAddrsInFile: 'در فایل آدرسی یافت نشد',
@@ -22888,12 +23186,12 @@ async function prefillInboundDefaults(context, stored) {
   const domain = (defaults && defaults.public_domain) || '';
   const sniEl = $m(pre + 'sni');
   if (sniEl) {
-    sniEl.placeholder = domain || 'example.com';
+    sniEl.placeholder = domain || '';
     if (!((stored && stored.custom_sni) || '').trim() && !sniEl.value.trim() && domain) sniEl.value = domain;
   }
   const hostEl = $m(pre + 'host');
   if (hostEl) {
-    hostEl.placeholder = domain || 'example.com';
+    hostEl.placeholder = domain || '';
     if (!((stored && stored.custom_host) || '').trim() && !hostEl.value.trim() && domain) hostEl.value = domain;
   }
 }
@@ -23038,6 +23336,73 @@ async function onInboundProtocolChange(context) {
     pathEl.placeholder = defaultPathForProtocol(protocol, defaults);
   }
   renderEffectiveParams(context);
+  if (context === 'edit') refreshEditLinkText();
+}
+
+let _editLinkSeq = 0;
+async function refreshEditLinkText(){
+  const box = $m('edit-link-text');
+  const uid = $m('eu') ? $m('eu').value : '';
+  if(!box || !uid) return;
+  if(!$m('mo-edit') || !$m('mo-edit').classList.contains('show')) return;
+  const protocol = $m('eprotocol') ? $m('eprotocol').value : '';
+  const fpSel = $m('efingerprint-sel') ? $m('efingerprint-sel').value : '';
+  const fingerprint = fpSel === 'custom' ? ($m('efingerprint-custom') ? $m('efingerprint-custom').value.trim().toLowerCase() : '') : fpSel === 'none' ? '' : fpSel;
+  const alpnSel = $m('ealpn-sel') ? $m('ealpn-sel').value : '';
+  const alpn = alpnSel === 'custom' ? ($m('ealpn-custom') ? $m('ealpn-custom').value.trim() : '') : (alpnSel || '');
+  const fragMode = $m('efrag-mode') ? $m('efrag-mode').value : '';
+  let fragment = '';
+  if (fragMode === 'tlshello') fragment = 'tlshello';
+  else if (fragMode === 'range') fragment = '1-3';
+  const echEnabled = $m('ech-edit') ? $m('ech-edit').classList.contains('on') : false;
+  const webproxySecretEdit = $m('ewebproxy-secret') ? $m('ewebproxy-secret').value.trim() : '';
+  const credSsPassword = $m('ess-password') ? $m('ess-password').value.trim() : '';
+  const mtprotoVariant = $m('emtproto-variant') ? $m('emtproto-variant').value || 'dd' : 'dd';
+  const mtprotoDomain = $m('emtproto-domain') ? $m('emtproto-domain').value.trim() || 'www.google.com' : 'www.google.com';
+  const webproxyPort = $m('ewebproxy-port') ? parseInt($m('ewebproxy-port').value) || 443 : 443;
+  const proxyPortEdit = $m('eproxy-port') ? parseInt($m('eproxy-port').value) || 0 : 0;
+  const port = protocol === 'webproxy' ? webproxyPort : parseInt($m('eport').value) || 443;
+  const body = {
+    label: $m('en2') ? $m('en2').value.trim() : '',
+    custom_path: $m('ep') ? $m('ep').value.trim() : '',
+    custom_sni: $m('esni') ? $m('esni').value.trim() : '',
+    custom_host: $m('ehost') ? $m('ehost').value.trim() : '',
+    custom_fp: fingerprint,
+    fingerprint: fingerprint,
+    alpn: alpn,
+    fragment: fragment,
+    fragment_mode: fragMode,
+    fragment_length: $m('efrag-length') ? $m('efrag-length').value.trim() || '100-200' : '100-200',
+    fragment_interval: $m('efrag-interval') ? $m('efrag-interval').value.trim() || '10-20' : '10-20',
+    tfo: $m('tfo-edit') ? $m('tfo-edit').classList.contains('on') : false,
+    ech_enabled: echEnabled,
+    ech_sni: echEnabled ? ($m('ech-sni-edit') ? $m('ech-sni-edit').value.trim() : '') : '',
+    ech_doh: echEnabled ? ($m('ech-doh-edit') ? $m('ech-doh-edit').value.trim() : '') : '',
+    ech_preset: $m('ech-preset-edit') ? $m('ech-preset-edit').value || '' : '',
+    allow_insecure: $m('insecure-edit') ? $m('insecure-edit').classList.contains('on') : false,
+    random_path: $m('random-edit') ? $m('random-edit').classList.contains('on') : false,
+    udp_enabled: $m('udp-edit') ? $m('udp-edit').classList.contains('on') : false,
+    enable_ipv6: $m('ipv6-edit') ? ($m('ipv6-edit').classList.contains('on') ? 1 : 0) : 1,
+    protocol: protocol,
+    profile: $m('eres-profile') ? $m('eres-profile').value || 'custom' : 'custom',
+    gaming_profile: $m('egaming-profile') ? $m('egaming-profile').value || 'off' : 'off',
+    port: port
+  };
+  if (protocol === 'ss-ws') { body.ss_method = $m('ess-method') ? $m('ess-method').value || '2022-blake3-aes-256-gcm' : '2022-blake3-aes-256-gcm'; if (credSsPassword) body.ss_password = credSsPassword; body.port = port; }
+  else if (protocol === 'vmess-ws') { body.vmess_security = $m('evmess-security') ? $m('evmess-security').value || 'auto' : 'auto'; body.port = port; }
+  else if (protocol === 'mtproto') { body.mtproto_variant = mtprotoVariant; if (mtprotoVariant === 'faketls') body.mtproto_domain = mtprotoDomain; body.port = proxyPortEdit || 8443; }
+  else if (protocol === 'webproxy') { body.port = webproxyPort; if (webproxySecretEdit) body.webproxy_secret = webproxySecretEdit; }
+  else if (protocol === 'socks5' || protocol === 'http-proxy') { body.port = proxyPortEdit || (protocol === 'socks5' ? 1080 : 3128); }
+  else { body.port = port; }
+  const seq = ++_editLinkSeq;
+  try{
+    const r = await authenticatedFetch('/api/links/' + encodeURIComponent(uid) + '/preview-link', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    if(!r.ok) return;
+    const d = await r.json();
+    if(seq !== _editLinkSeq) return;
+    if($m('eprotocol') && $m('eprotocol').value !== protocol) return;
+    if(d && typeof d.link === 'string') box.value = d.link;
+  }catch(e){}
 }
 
 function applyEchPreset(context) {
@@ -23819,7 +24184,8 @@ function inbOutCardHtml(c){
 }
 async function loadInbOutCard(){
   const body=$m('inb-out-body');
-  if(body)body.innerHTML='<div style="color:var(--text-3);font-size:0.9rem;"><span class="hc-spin"></span> '+(lang==='fa'?'در حال بارگذاری…':'Loading…')+'</div>';
+  const hadCards = body && body.getAttribute('data-loaded') === '1';
+  if(body && !hadCards)body.innerHTML='<div style="color:var(--text-3);font-size:0.9rem;"><span class="hc-spin"></span> '+(lang==='fa'?'در حال بارگذاری…':'Loading…')+'</div>';
   try{
     const [di,dout]=await Promise.all([fetchJsonTimeout('/api/inbounds',15000),fetchJsonTimeout('/api/outbounds',15000)]);
     if(!di.listener_cards||!di.listener_cards.length)throw new Error('listener_cards missing');
@@ -23830,7 +24196,7 @@ async function loadInbOutCard(){
     const out=(dout.proxy_lines||[]).map(x=>'<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>'+esc(x.host||'')+':'+esc(String(x.port||''))+'</b> <span class="tag">'+esc(x.protocol||'')+'</span><div style="color:var(--text-3);font-size:0.85rem;">'+(x.flag?'<span class="cc">'+esc(x.flag)+'</span> ':'')+(x.last_test_status?esc(x.last_test_status==='error'?t('failed'):x.last_test_status==='unsupported'?t('testUnsupported'):x.last_test_status)+' '+esc(String(x.last_latency_ms||0))+'ms':'')+'</div></div>').join('')||'<div>'+t('noProxyLines')+'</div>';
     if(body){body.innerHTML='<div style="min-width:0;grid-column:1/-1;"><div class="card-title" style="margin-bottom:6px;">'+headIn+'</div></div>'+cards+'<div style="min-width:0;grid-column:1/-1;"><div class="card-title" style="margin-bottom:6px;">'+headOut+'</div>'+out+'</div>';body.setAttribute('data-loaded','1');}
     return true;
-  }catch(e){ const b=$m('inb-out-body'); if(b)b.innerHTML='<div style="color:var(--danger);font-size:0.9rem;">'+(lang==='fa'?'بارگذاری ورودی‌ها و خروجی‌ها ناموفق بود: ':'Failed to load Inbounds and Outbounds: ')+esc(String(e&&e.message?e.message:e))+'</div><button class="btn btn-outline btn-sm" style="margin-top:8px;" onclick="loadInbOutCard()">'+(lang==='fa'?'تلاش دوباره':'Retry')+'</button>'; return false; }
+  }catch(e){ const b=$m('inb-out-body'); if(b && !hadCards)b.innerHTML='<div style="color:var(--danger);font-size:0.9rem;">'+(lang==='fa'?'بارگذاری ورودی‌ها و خروجی‌ها ناموفق بود: ':'Failed to load Inbounds and Outbounds: ')+esc(String(e&&e.message?e.message:e))+'</div><button class="btn btn-outline btn-sm" style="margin-top:8px;" onclick="loadInbOutCard()">'+(lang==='fa'?'تلاش دوباره':'Retry')+'</button>'; return false; }
 }
 function tgProxyLinkRow(label, url){
   if(!url) return '';
@@ -23900,6 +24266,7 @@ function pageFromLocation(){
 }
 var _initialPage=pageFromLocation();
 function switchPage(id,opts){
+  closeSxNav();
   if(SXPAGES.indexOf(id)===-1) id='dashboard';
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
   $m('page-'+id).classList.add('active');
@@ -24017,7 +24384,8 @@ function testCellHtml(l){
 }
 function rowActGrid(l, nativeLink, isProxy, wsAvailable){
   const uid = esc(l.uuid);
-  const noLinkTip = t('listenerDisabledNote');
+  const hostLimited = !!(l.proxy && l.proxy.listener_state === 'local_only');
+  const noLinkTip = hostLimited ? t('hostLimitedNote') : t('listenerDisabledNote');
   const copyBtn = nativeLink
     ? '<span class="tooltip-container"><button class="act-btn act-copy" data-act="copy" onclick="cpLink(\'' + esc(nativeLink) + '\')">' + icon('copy') + '</button><span class="tooltip-text">' + (isProxy ? t('copyProxyLinkTip') : t('copy')) + '</span></span>'
     : wsAvailable
@@ -24039,7 +24407,7 @@ function rowActGrid(l, nativeLink, isProxy, wsAvailable){
   if (!isProxy) cells = [copyBtn, clashBtn, singboxBtn, xrayBtn, qrBtn, subBtn, showBtn, testBtn, editBtn, delBtn];
   else if (l.protocol === 'socks5' || l.protocol === 'http-proxy') cells = [copyBtn, clashBtn, singboxBtn, qrBtn, subBtn, showBtn, editBtn, delBtn, cloneBtn];
   else cells = [copyBtn, qrBtn, subBtn, showBtn, editBtn, delBtn, cloneBtn];
-  return '<div class="row-act-grid">' + cells.join('') + '</div>' + ((nativeLink || wsAvailable) ? '' : '<div class="row-act-note">' + t('listenerDisabledNote') + '</div>');
+  return '<div class="row-act-grid">' + cells.join('') + '</div>' + ((nativeLink || wsAvailable) ? '' : '<div class="row-act-note">' + esc(noLinkTip) + '</div>');
 }
 function renderLinks(links) {
     const tb = $m('ltb'), em = $m('lempty');
@@ -24060,7 +24428,7 @@ function renderLinks(links) {
               cc = l.current_connections || 0,
               mc2 = l.max_connections || 0,
               check = selectedUids.has(l.uuid) ? 'checked' : '',
-              labelDisplay = esc(linkDisplayLabel(l)) + (l.proxy && !l.proxy.enabled && !(l.proxy.ws_enabled && (l.protocol === 'socks5' || l.protocol === 'http-proxy')) ? ' <span title="' + esc(t('proxyListenerDisabled') + (l.proxy.reason || '')) + '" style="color:var(--danger);font-size:0.8rem;">' + t('listenerDisabled') + '</span>' : ''),
+              labelDisplay = esc(linkDisplayLabel(l)) + (l.proxy && !l.proxy.enabled && !(l.proxy.ws_enabled && (l.protocol === 'socks5' || l.protocol === 'http-proxy')) ? (l.proxy.listener_state === 'local_only' ? ' <span title="' + esc(t('proxyHostLimited') + (l.proxy.reason || '')) + '" style="color:var(--warning);font-size:0.8rem;">' + t('hostLimited') + '</span>' : ' <span title="' + esc(t('proxyListenerDisabled') + (l.proxy.reason || '')) + '" style="color:var(--danger);font-size:0.8rem;">' + t('listenerDisabled') + '</span>') : ''),
               udpEnabled = l.udp_enabled !== undefined ? l.udp_enabled : true,
               isProxy = ['socks5', 'mtproto', 'webproxy', 'http-proxy'].includes(l.protocol),
               nativeLink = l.vless_link || (l.proxy && l.proxy.protocol_link) || '',
@@ -26412,6 +26780,7 @@ function stopSSE() {
     if (sseConnection) { sseConnection.close(); sseConnection = null; }
 }
 document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey){const pages=['dashboard','inbounds','active-users','addresses','ipscanner','logs','telegram','settings','about'];const num=parseInt(e.key);if(num>=1&&num<=pages.length)switchPage(pages[num-1]);}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeSxNav();});
 if(window.matchMedia('(prefers-color-scheme: dark)').matches && !localStorage.getItem('theme'))setTheme('dark');
 setTheme(theme);setLang(lang);loadGhCounts();checkAuth();
 setInterval(()=>{if(isAuthenticated && !isInitialChecking){loadStats();}},15000);
@@ -26843,6 +27212,7 @@ document.addEventListener('keydown', function(e) {
 });
 
 function toggleSxNav(){var s=document.querySelector('.sx-shell');if(s)s.classList.toggle('sx-nav-open');}
+function closeSxNav(){var s=document.querySelector('.sx-shell');if(s)s.classList.remove('sx-nav-open');}
 </script>
 </body>
 </html>"""
@@ -27011,8 +27381,8 @@ def build_xray_config(link: dict, proxy_line: dict, request: Request, address: s
         if link.get("random_path", False):
             path = "/" + _random_path_prefix(uid) + path
 
-    sni = link.get("custom_sni", "").strip() or domain
-    host = link.get("custom_host", "").strip() or domain
+    sni = _effective_sni_for_link(link, domain)
+    host = _effective_host_for_link(link, domain)
 
     fingerprint = link.get("fingerprint") or link.get("custom_fp") or "chrome"
     if not fingerprint or fingerprint.lower() == "none":
@@ -27093,9 +27463,8 @@ def build_xray_config(link: dict, proxy_line: dict, request: Request, address: s
         outbound["settings"] = {"servers": [{"address": address, "port": port, "method": ss_client_method(link.get("ss_method", "2022-blake3-aes-256-gcm")), "password": ss_password_for_client(link, link.get("ss_method", "2022-blake3-aes-256-gcm")), "uot": False}]}
 
     dns_mode = link.get("xray_dns_mode", "direct")
-    allowed_domains_str = link.get("xray_allowed_domains", "")
-    allowed_domains = [d.strip() for d in allowed_domains_str.split(",") if d.strip()]
-    blocked_domains = parse_domain_list(link.get("xray_blocked_domains", ""))
+    allowed_domains = _strip_example_domains(link.get("xray_allowed_domains", ""))
+    blocked_domains = _strip_example_domains(link.get("xray_blocked_domains", ""))
 
     bypass_iran = bool(link.get("bypass_iran", True))
     bypass_china = bool(link.get("bypass_china", False))
@@ -27250,15 +27619,14 @@ async def xray_balancer_config(uid: str, request: Request):
             addresses_list = list(CUSTOM_ADDRESSES)
         addresses = [a.split('/')[0] for a in addresses_list]
 
-    if not addresses:
-        addresses = [get_domain(request)]
+    addresses = _sanitize_address_list(addresses, get_domain(request))
 
     uid_link = link["uid"]
     domain = get_domain(request)
     port = link.get("port", 443)
     path = get_effective_path(link).replace("{uid}", uid_link)
-    sni = link.get("custom_sni", "").strip() or domain
-    host = link.get("custom_host", "").strip() or domain
+    sni = _effective_sni_for_link(link, domain)
+    host = _effective_host_for_link(link, domain)
     fingerprint = link.get("fingerprint") or link.get("custom_fp") or "chrome"
     if not fingerprint or fingerprint.lower() == "none":
         fingerprint = "chrome"
@@ -27342,9 +27710,8 @@ async def xray_balancer_config(uid: str, request: Request):
             ob["settings"] = {"servers": [{"address": ip, "port": port, "method": ss_client_method(link.get("ss_method", "2022-blake3-aes-256-gcm")), "password": ss_password_for_client(link, link.get("ss_method", "2022-blake3-aes-256-gcm")), "uot": False}]}
         outbounds.append(ob)
 
-    allowed_domains_str = link.get("xray_allowed_domains", "")
-    allowed_domains = [d.strip() for d in allowed_domains_str.split(",") if d.strip()]
-    blocked_domains = parse_domain_list(link.get("xray_blocked_domains", ""))
+    allowed_domains = _strip_example_domains(link.get("xray_allowed_domains", ""))
+    blocked_domains = _strip_example_domains(link.get("xray_blocked_domains", ""))
 
     bypass_iran = bool(link.get("bypass_iran", True))
     bypass_china = bool(link.get("bypass_china", False))
@@ -27486,6 +27853,7 @@ async def xray_config(uid: str, request: Request):
             addresses_list = list(CUSTOM_ADDRESSES)
         addresses = [a.split('/')[0] for a in addresses_list]
 
+    addresses = _sanitize_address_list(addresses, get_domain(request))
     configs = []
     for addr in addresses:
         configs.append(build_xray_config(link, None, request, addr))
