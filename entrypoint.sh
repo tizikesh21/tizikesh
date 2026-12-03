@@ -54,9 +54,46 @@ mkdir -p "$DB_DIR" 2>/dev/null || true
 chown -R sulgx:sulgx "$DATA_DIR" 2>/dev/null || true
 
 if [ -f "$ENV_FILE" ]; then
-  set -a
-  . "$ENV_FILE" 2>/dev/null || true
-  set +a
+  SULGX_ENV_TMP="$(mktemp)"
+  if python3 - "$ENV_FILE" "$SULGX_ENV_TMP" <<'PYEOF'
+import os
+import re
+import shlex
+import sys
+src = sys.argv[1]
+out = sys.argv[2]
+lines = []
+try:
+    with open(src, "r", encoding="utf-8", errors="replace") as handle:
+        raw_lines = handle.read().splitlines()
+except OSError:
+    raw_lines = []
+for raw in raw_lines:
+    line = raw.strip()
+    if not line or line[:1] == chr(35):
+        continue
+    if line.startswith("export "):
+        line = line[len("export "):].strip()
+    match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+    if not match:
+        continue
+    key = match.group(1)
+    value = match.group(2).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("\"", "'"):
+        value = value[1:-1]
+    lines.append(key + "=" + shlex.quote(value))
+try:
+    with open(out, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + ("\n" if lines else ""))
+except OSError:
+    pass
+PYEOF
+  then
+    set -a
+    . "$SULGX_ENV_TMP" 2>/dev/null || true
+    set +a
+  fi
+  rm -f "$SULGX_ENV_TMP" 2>/dev/null || true
 fi
 
 SULGX_DB_HAS_ADMIN_HASH=no
@@ -94,6 +131,13 @@ print('secret=' + secret)
   esac
 fi
 
+sulgx_env_append() {
+  _key="$1"
+  _val="$2"
+  _quoted="$(python3 -c "import shlex,sys; print(shlex.quote(sys.argv[1]))" "$_val")"
+  printf '%s\n' "$_key=$_quoted" >> "$ENV_FILE" 2>/dev/null || true
+}
+
 SULGX_GENERATED_ADMIN=no
 
 if [ -z "${DATABASE_URL:-}" ]; then
@@ -109,7 +153,7 @@ if [ -z "${DATABASE_URL:-}" ]; then
   fi
   if [ "$SULGX_DB_HAS_ADMIN_HASH" = "no" ] && [ -z "${ADMIN_PASSWORD:-}" ]; then
     SULGX_NEW_ADMIN_PASSWORD="admin"
-    printf '%s\n' "ADMIN_PASSWORD='admin'" >> "$ENV_FILE" 2>/dev/null || true
+    sulgx_env_append ADMIN_PASSWORD "admin"
     export ADMIN_PASSWORD="admin"
     SULGX_GENERATED_ADMIN=yes
   fi
@@ -117,9 +161,9 @@ if [ -z "${DATABASE_URL:-}" ]; then
     SULGX_NEW_SECRET_KEY="$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")"
     SULGX_NEW_TG_PROXY_SECRET="$(SULGX_SECRET="$SULGX_NEW_SECRET_KEY" python3 -c "import hashlib, os; print('dd' + hashlib.sha256((os.environ.get('SULGX_SECRET', '') + 'mtproxy-secret').encode()).hexdigest()[:32])")"
     SULGX_NEW_TG_WEB_SECRET="$(SULGX_SECRET="$SULGX_NEW_SECRET_KEY" python3 -c "import hashlib, os; print(hashlib.sha256((os.environ.get('SULGX_SECRET', '') + 'tg-web-secret').encode()).hexdigest()[:32])")"
-    printf '%s\n' "SECRET_KEY='$SULGX_NEW_SECRET_KEY'" >> "$ENV_FILE" 2>/dev/null || true
-    printf '%s\n' "TG_PROXY_SECRET='$SULGX_NEW_TG_PROXY_SECRET'" >> "$ENV_FILE" 2>/dev/null || true
-    printf '%s\n' "TG_WEB_SECRET='$SULGX_NEW_TG_WEB_SECRET'" >> "$ENV_FILE" 2>/dev/null || true
+    sulgx_env_append SECRET_KEY "$SULGX_NEW_SECRET_KEY"
+    sulgx_env_append TG_PROXY_SECRET "$SULGX_NEW_TG_PROXY_SECRET"
+    sulgx_env_append TG_WEB_SECRET "$SULGX_NEW_TG_WEB_SECRET"
     export SECRET_KEY="$SULGX_NEW_SECRET_KEY"
     export TG_PROXY_SECRET="$SULGX_NEW_TG_PROXY_SECRET"
     export TG_WEB_SECRET="$SULGX_NEW_TG_WEB_SECRET"
@@ -134,7 +178,7 @@ if [ "$TG_WEB_SECRET_VALID" != "yes" ]; then
   if grep -q "^TG_WEB_SECRET=" "$ENV_FILE" 2>/dev/null; then
     sed -i "/^TG_WEB_SECRET=/d" "$ENV_FILE" 2>/dev/null || true
   fi
-  printf '%s\n' "TG_WEB_SECRET=$SULGX_NEW_TG_WEB_SECRET" >> "$ENV_FILE" 2>/dev/null || true
+  sulgx_env_append TG_WEB_SECRET "$SULGX_NEW_TG_WEB_SECRET"
   export TG_WEB_SECRET="$SULGX_NEW_TG_WEB_SECRET"
   printf '%s\n' "SulgX entrypoint: TG_WEB_SECRET was missing or invalid, a valid secret was generated and stored for this deployment"
 fi
@@ -159,13 +203,13 @@ if [ -z "${1:-}" ]; then
   set -- python main.py
 fi
 
-if [ "$(id -u)" = "0" ] && command -v gosu >/dev/null 2>&1 && id sulgx >/dev/null 2>&1; then
-  echo "SulgX entrypoint: attempting gosu sulgx $*"
-  if gosu sulgx "$@"; then
-    exit 0
-  else
-    echo "SulgX entrypoint: WARNING - gosu failed. Falling back to running as uid=$(id -u)." >&2
+if [ "$(id -u)" = "0" ]; then
+  if command -v gosu >/dev/null 2>&1 && id sulgx >/dev/null 2>&1; then
+    echo "SulgX entrypoint: attempting gosu sulgx $*"
+    exec gosu sulgx "$@"
   fi
+  echo "SulgX entrypoint: ERROR - refusing to run as root because gosu to sulgx is unavailable" >&2
+  exit 1
 fi
 
 echo "SulgX entrypoint: executing $* as uid=$(id -u)"
