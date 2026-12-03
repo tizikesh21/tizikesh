@@ -16,6 +16,7 @@ import functools
 import gzip
 import ipaddress
 import socket
+import ssl
 import uuid as uuid_lib
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse
@@ -111,6 +112,8 @@ _W7_PROXY_IDLE_SECONDS = 300.0
 _W7_WEB_SESSION_LIMIT = 1000
 _W7_WEB_SESSION_IP_KEYS = ("client_ip", "remote_ip", "ip", "peer_ip", "client")
 _W7_WEB_SCHEMA_WARNED = set()
+_WEB_SESSION_DROP_COUNTS = {}
+_WEB_SESSION_DROP_LOGGED = set()
 KEEP_ALIVE_STATE = {"last_attempt": "", "last_ok": "", "last_error": "", "consecutive_failures": 0, "total_attempts": 0, "total_success": 0, "last_targets_ok": 0, "last_targets_total": 0}
 KEEP_ALIVE_TARGETS_EXTRA = [t.strip() for t in os.environ.get("KEEP_ALIVE_TARGETS", "").split(",") if t.strip()]
 KEEP_ALIVE_MAX_RETRIES = 3
@@ -178,6 +181,14 @@ _WEB_TOKEN_ALIASES = {}
 _TELEMT_ROOT_CHILD_TOKEN = os.environ.get("TELEMT_ROOT_CHILD_TOKEN", "").strip() or secrets.token_hex(24)
 _TELEMT_ROOT_SYNC_LOCK = asyncio.Lock()
 _TELEMT_ROOT_SYNC_STATE = {"last_attempt": 0.0, "last_error": "", "last_key": ""}
+_TELEMT_WEB_PROFILE_CHECK = {"checked_at": "", "ok": True, "wanted": [], "live": [], "missing": [], "extra": [], "host": "", "live_hosts": [], "error": ""}
+_TELEGRAM_DC_HOSTS = (("149.154.175.50", 443), ("149.154.167.51", 443), ("149.154.175.100", 443), ("149.154.167.91", 443), ("149.154.171.5", 443), ("91.108.56.100", 443))
+_TELEGRAM_DC_PROBE = {"checked_at": "", "ok": None, "results": [], "summary": ""}
+_WEB_ROUTE_LOG = deque(maxlen=200)
+_WEB_ROUTE_LOG_LAST = {}
+_WEB_ROUTE_LOG_THROTTLE_SECONDS = 5.0
+_WEB_RAW_SESSION_ROW = {"logged_at": "", "user": "", "session_ref": "", "trace_session_id": "", "client_ip": "", "host": "", "carrier": "", "state": ""}
+_WEB_RAW_ROW_LOGGED = {}
 _TELEMT_ROOT_SYNC_COOLDOWN_SECONDS = 120.0
 _PROXY_CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 
@@ -704,6 +715,7 @@ async def _telemt_refresh_web_status():
         status = await _tg_call("telemt_web_status", _TELEMT_ROOT_CHILD_UID)
     except Exception as exc:
         _TELEMT_WEB_STATUS_META["error"] = str(exc)
+        _TELEMT_WEB_STATUS_CACHE.pop(_TELEMT_ROOT_CHILD_UID, None)
         return
     if isinstance(status, dict):
         _TELEMT_WEB_STATUS_CACHE[_TELEMT_ROOT_CHILD_UID] = (status, time.monotonic())
@@ -711,6 +723,7 @@ async def _telemt_refresh_web_status():
         _TELEMT_WEB_STATUS_META["error"] = ""
     else:
         _TELEMT_WEB_STATUS_META["error"] = "telemt WEB API did not return a status"
+        _TELEMT_WEB_STATUS_CACHE.pop(_TELEMT_ROOT_CHILD_UID, None)
 
 
 def _telemt_web_cache_state():
@@ -738,7 +751,22 @@ def _web_sessions_for_uid(uid):
     username = str(username_fn(uid)) if username_fn is not None else ""
     if not username:
         return []
-    return [row for row in rows if isinstance(row, dict) and str(row.get("user") or "") == username]
+    kept = []
+    dropped = 0
+    dropped_users = []
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("user") or "") == username:
+            kept.append(row)
+        elif isinstance(row, dict):
+            dropped += 1
+            dropped_user = str(row.get("user") or "")
+            if dropped_user and dropped_user not in dropped_users:
+                dropped_users.append(dropped_user)
+    _WEB_SESSION_DROP_COUNTS[str(uid)] = {"raw": len(rows), "dropped": dropped, "dropped_users": dropped_users}
+    if dropped > 0 and str(uid) not in _WEB_SESSION_DROP_LOGGED:
+        _WEB_SESSION_DROP_LOGGED.add(str(uid))
+        logger.warning("WEB session rows dropped for uid " + str(uid) + ": " + str(dropped) + " of " + str(len(rows)) + " rows have a user that does not match the inbound username; dropped users: " + ",".join(dropped_users))
+    return kept
 
 
 async def _telemt_root_child_is_rooted():
@@ -785,6 +813,7 @@ async def _telemt_sync_root_vhost():
                 WEBPROXY_STATE["child_errors"].pop(_TELEMT_ROOT_CHILD_UID, None)
             return
         if not _telemt_valid_web_host(host):
+            WEBPROXY_STATE["child_errors"][_TELEMT_ROOT_CHILD_UID] = "waiting for public domain"
             return
         if key == _TELEMT_ROOT_PROFILE_KEY and _TELEMT_ROOT_CHILD_UID in _TELEMT_PROVISIONED.get("web", set()):
             if await _telemt_root_child_is_rooted():
@@ -4462,6 +4491,35 @@ async def refresh_proxy_listener_status(force=False):
         return TG_PROXY_STATUS
 
 
+async def _telemt_verify_web_profiles(rows):
+    if _tg_fn("telemt_web_verify_profiles") is None:
+        return
+    profiles = []
+    for link in rows:
+        try:
+            secret_hex = _web_secret_hex_for_link(link)
+        except ValueError as exc:
+            _TELEMT_WEB_PROFILE_CHECK.update({"checked_at": datetime.now(UTC).isoformat(), "ok": False, "wanted": [], "live": [], "missing": [], "extra": [], "host": get_domain(), "live_hosts": [], "error": str(exc)})
+            logger.warning("WEB profile check cannot run: " + str(exc))
+            return
+        max_sessions = int(link.get("max_connections") or 0)
+        if max_sessions <= 0:
+            max_sessions = 8
+        profiles.append({"uid": str(link.get("uid", "")), "secret_hex": secret_hex, "max_sessions": max_sessions, "max_streams": 512})
+    host = get_domain()
+    try:
+        result = await _tg_call("telemt_web_verify_profiles", _TELEMT_ROOT_CHILD_UID, profiles, host)
+    except Exception as exc:
+        _TELEMT_WEB_PROFILE_CHECK.update({"checked_at": datetime.now(UTC).isoformat(), "error": "telemt WEB profile verification failed: " + str(exc)})
+        logger.warning("WEB profile check failed: " + str(exc))
+        return
+    if not isinstance(result, dict):
+        return
+    _TELEMT_WEB_PROFILE_CHECK.update({"checked_at": datetime.now(UTC).isoformat(), "ok": bool(result.get("ok")), "wanted": list(result.get("wanted") or []), "live": list(result.get("live") or []), "missing": list(result.get("missing") or []), "extra": list(result.get("extra") or []), "host": str(result.get("host") or host), "live_hosts": list(result.get("live_hosts") or []), "error": str(result.get("error") or "")})
+    if not result.get("ok"):
+        logger.warning("WEB profile mismatch on host " + str(host) + ": wanted " + str(len(result.get("wanted") or [])) + " live users (" + ",".join(str(item) for item in (result.get("wanted") or [])) + "), child has " + str(len(result.get("live") or [])) + " live users (" + ",".join(str(item) for item in (result.get("live") or [])) + "), missing " + ",".join(str(item) for item in (result.get("missing") or [])) + ", extra " + ",".join(str(item) for item in (result.get("extra") or [])))
+
+
 async def _telemt_retry_web_children():
     if tgproxy is None:
         return
@@ -4471,6 +4529,11 @@ async def _telemt_retry_web_children():
         rows = [link for link in LINKS.values() if (link.get("protocol") or "") == "webproxy" and link.get("active")]
     if not rows:
         return
+    if _TELEMT_ROOT_CHILD_UID in _TELEMT_PROVISIONED.get("web", set()) and _telemt_web_port_for_uid(_TELEMT_ROOT_CHILD_UID) is not None:
+        try:
+            await _telemt_verify_web_profiles(rows)
+        except Exception:
+            pass
     child_errors = WEBPROXY_STATE.get("child_errors") or {}
     needs = _TELEMT_ROOT_CHILD_UID not in _TELEMT_PROVISIONED.get("web", set()) or _TELEMT_ROOT_CHILD_UID in child_errors or _telemt_web_port_for_uid(_TELEMT_ROOT_CHILD_UID) is None
     if not needs:
@@ -4848,6 +4911,8 @@ async def _telemt_web_sync_once():
         _TELEMT_WEB_STATUS_CACHE[_TELEMT_ROOT_CHILD_UID] = (status, time.monotonic())
         _TELEMT_WEB_STATUS_META["updated_at"] = time.monotonic()
         _TELEMT_WEB_STATUS_META["error"] = ""
+    if isinstance(status, dict):
+        _web_log_raw_session_row(status)
     now = time.monotonic()
     prev_runtime = _TELEMT_WEB_RUNTIME_LAST.get("sample")
     runtime_delta = 0
@@ -8937,7 +9002,9 @@ def _forwarder_headers(request, host, client_ip):
         lower = key.lower()
         if lower in _FORWARDER_HOP_BY_HOP:
             continue
-        if lower in ("authorization", "cookie"):
+        if lower == "cookie":
+            continue
+        if lower == "authorization" and not value.lower().startswith("bearer "):
             continue
         if lower.startswith("x-forwarded-") or lower in ("forwarded",) or lower.startswith("cf-"):
             continue
@@ -8959,15 +9026,70 @@ def _web_live_observe(uid, up_n, down_n):
     entry[1] += max(0, int(down_n or 0))
 
 
+def _web_route_log(request, uid=""):
+    try:
+        method = str(request.method or "")
+    except Exception:
+        method = ""
+    try:
+        path = str(request.url.path or "")
+    except Exception:
+        path = ""
+    try:
+        params = request.query_params
+        bridge = "1" if (params.get("bridge", "") or params.get("capability", "") or params.get("cap", "")) else "0"
+    except Exception:
+        bridge = "0"
+    if path == "/":
+        route = "root-bridge"
+    elif path.startswith("/api/v1/"):
+        route = "api-v1"
+    elif re.fullmatch(r"(?:[0-9a-f]{12}|[0-9a-f]{24})", (path or "").strip("/")):
+        route = "bare-token"
+    else:
+        route = "token-path"
+    entry = {"ts": datetime.now(UTC).isoformat(), "method": method, "path": path, "bridge": bridge, "route": route, "uid": str(uid or "")}
+    _WEB_ROUTE_LOG.append(entry)
+    throttle_key = (method, path, route)
+    now = time.monotonic()
+    last = _WEB_ROUTE_LOG_LAST.get(throttle_key) or 0.0
+    if now - float(last) >= _WEB_ROUTE_LOG_THROTTLE_SECONDS:
+        _WEB_ROUTE_LOG_LAST[throttle_key] = now
+        if len(_WEB_ROUTE_LOG_LAST) > 1024:
+            _WEB_ROUTE_LOG_LAST.clear()
+            _WEB_ROUTE_LOG_LAST[throttle_key] = now
+        logger.info("WEB route " + method + " " + path + " bridge=" + bridge + " route=" + route + " uid=" + str(uid or ""))
+
+
+def _web_log_raw_session_row(status):
+    rows = _telemt_web_sessions_value(status)
+    if not isinstance(rows, list) or not rows:
+        return
+    row = rows[0]
+    if not isinstance(row, dict):
+        return
+    ref = str(row.get("session_ref") or row.get("trace_session_id") or "")
+    user = str(row.get("user") or "")
+    row_key = ref or (user + "|" + str(row.get("client_ip") or row.get("remote_ip") or row.get("ip") or ""))
+    if not row_key:
+        row_key = "row-" + str(len(_WEB_RAW_ROW_LOGGED))
+    if row_key in _WEB_RAW_ROW_LOGGED:
+        return
+    if len(_WEB_RAW_ROW_LOGGED) >= 512:
+        _WEB_RAW_ROW_LOGGED.pop(next(iter(_WEB_RAW_ROW_LOGGED)))
+    _WEB_RAW_ROW_LOGGED[row_key] = time.monotonic()
+    _WEB_RAW_SESSION_ROW.update({"logged_at": datetime.now(UTC).isoformat(), "user": user, "session_ref": str(row.get("session_ref") or ""), "trace_session_id": str(row.get("trace_session_id") or ""), "client_ip": _web_session_client_ip(row), "host": str(row.get("host") or ""), "carrier": str(row.get("carrier") or ""), "state": str(row.get("state") or "")})
+    logger.warning("WEB raw session row user=" + user + " session_ref=" + str(row.get("session_ref") or "") + " trace_session_id=" + str(row.get("trace_session_id") or "") + " client_ip=" + _WEB_RAW_SESSION_ROW["client_ip"] + " host=" + str(row.get("host") or "") + " carrier=" + str(row.get("carrier") or "") + " state=" + str(row.get("state") or ""))
+
+
 async def _forward_http_to_telemt(request, uid, upstream_path, upstream_query=b"", body=b"", quota_uid=None):
+    _web_route_log(request, quota_uid or uid)
     host = get_domain(request)
     client_ip = _forwarder_client_ip(request)
     port = _telemt_web_port_for_uid(uid)
     if not port:
         return JSONResponse(status_code=502, content={"ok": False, "detail": "telemt WEB child is not running for this inbound"})
     eff_uid = quota_uid or uid
-    if _web_quota_remaining(eff_uid) == 0:
-        return JSONResponse(status_code=403, content={"ok": False, "detail": "traffic limit reached"})
     upstream = "http://127.0.0.1:" + str(port) + upstream_path
     if upstream_query:
         upstream += "?" + upstream_query.decode("latin-1")
@@ -8983,22 +9105,19 @@ async def _forward_http_to_telemt(request, uid, upstream_path, upstream_query=b"
         return JSONResponse(status_code=504, content={"ok": False, "detail": "upstream WEB proxy timed out"})
     except Exception as exc:
         return JSONResponse(status_code=502, content={"ok": False, "detail": "upstream WEB proxy error: " + str(exc)})
-    if body:
+    resp_headers = {k: v for k, v in resp.headers.items() if k.lower() not in _FORWARDER_HOP_BY_HOP}
+    status = resp.status_code
+    if body and status < 400:
         try:
             await account_web(eff_uid, len(body), 0)
         except Exception:
             pass
-    resp_headers = {k: v for k, v in resp.headers.items() if k.lower() not in _FORWARDER_HOP_BY_HOP}
-    status = resp.status_code
     total = {"down": 0}
 
     async def _forward_gen():
         try:
             async for chunk in resp.aiter_raw():
                 if chunk:
-                    remaining = _web_quota_remaining(eff_uid)
-                    if remaining is not None and total["down"] + len(chunk) > remaining:
-                        break
                     total["down"] += len(chunk)
                     _web_live_observe(quota_uid or uid, 0, len(chunk))
                     yield chunk
@@ -9011,7 +9130,7 @@ async def _forward_http_to_telemt(request, uid, upstream_path, upstream_query=b"
                 await client.aclose()
             except Exception:
                 pass
-            if total["down"]:
+            if total["down"] and status < 400:
                 try:
                     await account_web(eff_uid, 0, total["down"])
                 except Exception:
@@ -9028,9 +9147,6 @@ async def _forward_ws_to_telemt(websocket, uid, upstream_path, quota_uid=None):
         await websocket.close(code=1011)
         return
     eff_uid = quota_uid or uid
-    if _web_quota_remaining(eff_uid) == 0:
-        await websocket.close(code=1008, reason="traffic limit reached")
-        return
     offered = websocket.headers.get("sec-websocket-protocol", "")
     subprotocols = [part.strip() for part in offered.split(",") if part.strip()] or None
     raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -9078,9 +9194,6 @@ async def _forward_ws_to_telemt(websocket, uid, upstream_path, quota_uid=None):
                     text = message.get("text")
                     data = text.encode("utf-8") if text else b""
                 if data:
-                    remaining = _web_quota_remaining(eff_uid)
-                    if remaining is not None and up_total + down_total + len(data) > remaining:
-                        break
                     up_total += len(data)
                     _web_live_observe(quota_uid or uid, len(data), 0)
                     await upstream_ws.send(data)
@@ -9101,9 +9214,6 @@ async def _forward_ws_to_telemt(websocket, uid, upstream_path, quota_uid=None):
                     continue
                 if isinstance(data, str):
                     data = data.encode("utf-8")
-                remaining = _web_quota_remaining(eff_uid)
-                if remaining is not None and up_total + down_total + len(data) > remaining:
-                    break
                 down_total += len(data)
                 _web_live_observe(quota_uid or uid, 0, len(data))
                 await websocket.send_bytes(data)
@@ -9429,6 +9539,7 @@ async def _root_bridge_response(request):
             matched = candidate
             break
     if matched is None:
+        _web_route_log(request, "")
         return Response(content="no active WEB proxy inbound for this bridge capability", status_code=404, media_type="text/plain", headers={"Cache-Control": "no-store"})
     query = request.url.query.encode("latin-1") if request.url.query else b""
     return await _forward_http_to_telemt(request, _TELEMT_ROOT_CHILD_UID, "/", query, body=b"", quota_uid=str(matched.get("uid", "")))
@@ -11451,6 +11562,12 @@ async def telegram_proxy_status(request: Request, _=Depends(require_auth)):
             next_steps.append("Enable the WEB proxy: it needs a SECRET_KEY (set at first boot). The WEB proxy rides the panel HTTPS port, so it is the only Telegram proxy that works on this host.")
     elif not web_link_443:
         next_steps.append("Create a WEB proxy inbound on port 443 (Links page, protocol Telegram WEB proxy) so the card below shows a working tg://webproxy link.")
+    if _TELEMT_WEB_PROFILE_CHECK.get("checked_at") and not _TELEMT_WEB_PROFILE_CHECK.get("ok"):
+        _pc = _TELEMT_WEB_PROFILE_CHECK
+        if _pc.get("error"):
+            next_steps.append("WEB profile mismatch: " + str(_pc.get("error")) + " Wanted " + str(len(_pc.get("wanted") or [])) + " live users, child has " + str(len(_pc.get("live") or [])) + ".")
+        else:
+            next_steps.append("WEB profile mismatch: wanted " + str(len(_pc.get("wanted") or [])) + " live users (" + ", ".join(str(item) for item in (_pc.get("wanted") or [])) + "), child has " + str(len(_pc.get("live") or [])) + " (" + ", ".join(str(item) for item in (_pc.get("live") or [])) + ").")
     if single_port_host:
         next_steps.append("MTProto stays disabled here: this host exposes a single HTTPS port, and raw TCP listeners cannot be published on it. Use the WEB proxy, which rides the panel HTTPS port and needs no published TCP port, or move the panel to a VPS / Railway TCP Proxy for MTProto.")
     _tg_public_port = _test_public_address(request)[3]
@@ -11476,6 +11593,10 @@ async def telegram_proxy_status(request: Request, _=Depends(require_auth)):
         "tg_web_secret_source": _WEB_BASE_SECRET_SOURCE or "",
         "mtproxy_per_link_secret": True,
         "mtproxy_note": "MTProto links are per inbound: each MTProto inbound carries its own derived secret, so no shared link is published here. Open the inbound row on the Links page to copy its own tg://proxy link.",
+        "web_profile_check": {"checked_at": str(_TELEMT_WEB_PROFILE_CHECK.get("checked_at") or ""), "ok": bool(_TELEMT_WEB_PROFILE_CHECK.get("ok")), "wanted": list(_TELEMT_WEB_PROFILE_CHECK.get("wanted") or []), "live": list(_TELEMT_WEB_PROFILE_CHECK.get("live") or []), "missing": list(_TELEMT_WEB_PROFILE_CHECK.get("missing") or []), "extra": list(_TELEMT_WEB_PROFILE_CHECK.get("extra") or []), "host": str(_TELEMT_WEB_PROFILE_CHECK.get("host") or ""), "live_hosts": list(_TELEMT_WEB_PROFILE_CHECK.get("live_hosts") or []), "error": str(_TELEMT_WEB_PROFILE_CHECK.get("error") or "")},
+        "dc_probe": {"checked_at": str(_TELEGRAM_DC_PROBE.get("checked_at") or ""), "ok": _TELEGRAM_DC_PROBE.get("ok"), "results": list(_TELEGRAM_DC_PROBE.get("results") or []), "summary": str(_TELEGRAM_DC_PROBE.get("summary") or "")},
+        "web_route_log": list(_WEB_ROUTE_LOG)[-20:],
+        "web_raw_session_row": dict(_WEB_RAW_SESSION_ROW),
         "next_steps": next_steps,
         "deployment_notes": [
             "Cloady / Render expose a single public HTTPS port, so only the WEB proxy works there. MTProto needs its own raw TCP port and stays disabled.",
@@ -11483,6 +11604,55 @@ async def telegram_proxy_status(request: Request, _=Depends(require_auth)):
             "Keep use personal and light: running a public circumvention proxy may breach the host fair-use policy."
         ]
     }
+
+
+def _telegram_dc_tls_attempt(host, port):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    raw = socket.create_connection((host, port), timeout=3.0)
+    try:
+        wrapped = ctx.wrap_socket(raw, server_hostname=None)
+        try:
+            wrapped.close()
+        except OSError:
+            pass
+    except Exception:
+        try:
+            raw.close()
+        except OSError:
+            pass
+        raise
+
+
+async def _telegram_dc_probe_one(host, port):
+    started = time.monotonic()
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3.0)
+    except asyncio.TimeoutError:
+        return {"dc": host, "port": port, "tcp_ok": False, "tcp_ms": None, "tls_ok": False, "tls_ms": None, "error": "TCP connect timed out after 3s"}
+    except OSError as exc:
+        return {"dc": host, "port": port, "tcp_ok": False, "tcp_ms": None, "tls_ok": False, "tls_ms": None, "error": str(exc)}
+    tcp_ms = round((time.monotonic() - started) * 1000, 1)
+    try:
+        writer.close()
+        await writer.wait_closed()
+    except Exception:
+        pass
+    tls_ok = False
+    tls_ms = None
+    tls_error = ""
+    try:
+        tls_started = time.monotonic()
+        await asyncio.wait_for(asyncio.to_thread(_telegram_dc_tls_attempt, host, port), timeout=4.0)
+        tls_ms = round((time.monotonic() - tls_started) * 1000, 1)
+        tls_ok = True
+    except Exception as exc:
+        tls_error = str(exc)[:200]
+    result = {"dc": host, "port": port, "tcp_ok": True, "tcp_ms": tcp_ms, "tls_ok": tls_ok, "tls_ms": tls_ms, "error": ""}
+    if not tls_ok:
+        result["error"] = tls_error
+    return result
 
 
 @app.post("/api/telegram/test")
@@ -11527,6 +11697,24 @@ async def telegram_test(request: Request, _=Depends(require_auth)):
     if not send_ok:
         return {"ok": False, "step": "sendMessage", "error": send_error or "test message could not be delivered", "webhook_health": dict(TELEGRAM_WEBHOOK_HEALTH), "bot_username": str(me.get("username") or "")}
     return {"ok": True, "step": "sendMessage", "bot_username": str(me.get("username") or ""), "webhook_url": str(info.get("url") or ""), "pending_update_count": int(info.get("pending_update_count") or 0), "last_error_message": str(info.get("last_error_message") or ""), "webhook_health": dict(TELEGRAM_WEBHOOK_HEALTH)}
+
+
+@app.post("/api/telegram/dc-probe")
+async def telegram_dc_probe(request: Request, _=Depends(require_auth)):
+    results = await asyncio.gather(*[_telegram_dc_probe_one(host, port) for host, port in _TELEGRAM_DC_HOSTS])
+    ok = any(bool(item.get("tcp_ok")) for item in results)
+    reached = sum(1 for item in results if item.get("tcp_ok"))
+    fastest = None
+    for item in results:
+        if item.get("tcp_ms") is not None and (fastest is None or float(item["tcp_ms"]) < fastest):
+            fastest = float(item["tcp_ms"])
+    if ok:
+        summary = "Telegram DCs reachable: " + str(reached) + "/" + str(len(results)) + " TCP connects on port 443 succeeded" + (" (fastest " + str(fastest) + " ms)" if fastest is not None else "") + ". If the WEB proxy still shows no session, the child is rejecting the client, not the network."
+    else:
+        summary = "No Telegram DC answered a TCP connect on port 443 from this host: the telemt child cannot reach Telegram DCs, so no WEB session can be created even with correct profiles."
+        logger.warning("Telegram DC probe failed: no DC answered a TCP connect on port 443 from this host")
+    _TELEGRAM_DC_PROBE.update({"checked_at": datetime.now(UTC).isoformat(), "ok": ok, "results": list(results), "summary": summary})
+    return {"ok": ok, "results": list(results), "summary": summary, "checked_at": str(_TELEGRAM_DC_PROBE.get("checked_at") or "")}
 
 
 @app.get("/tgweb")
@@ -12111,10 +12299,14 @@ async def list_active_users(_=Depends(require_auth)):
         pass
     sessions = active_users_snapshot()
     raw_session_count = sum(s.get("session_count", 1) for s in sessions)
+    web_active_uids = {str(l.get("uid") or "") for l in LINKS.values() if (l.get("protocol") or "") == "webproxy" and l.get("active")}
+    web_raw_rows = sum(int((_WEB_SESSION_DROP_COUNTS.get(u) or {}).get("raw") or 0) for u in web_active_uids)
+    web_dropped_rows = sum(int((_WEB_SESSION_DROP_COUNTS.get(u) or {}).get("dropped") or 0) for u in web_active_uids)
+    web_session_drops = {u: _WEB_SESSION_DROP_COUNTS[u] for u in sorted(web_active_uids) if u in _WEB_SESSION_DROP_COUNTS}
     await _flush_session_events()
     _devices = sum(int(s.get("device_count") or 0) for s in sessions)
     session_stats = await session_event_stats(raw_session_count, devices=_devices, cards=len(sessions))
-    return {"sessions": sessions, "total": len(sessions), "total_up_bps": sum(s["up_bps"] for s in sessions), "total_down_bps": sum(s["down_bps"] for s in sessions), "aggregated": True, "raw_session_count": raw_session_count, "devices": _devices, "connections": raw_session_count, "cards": len(sessions), "session_stats": session_stats, "mtproto_unavailable": _mtproto_unavailable_on_host()}
+    return {"sessions": sessions, "total": len(sessions), "total_up_bps": sum(s["up_bps"] for s in sessions), "total_down_bps": sum(s["down_bps"] for s in sessions), "aggregated": True, "raw_session_count": raw_session_count, "devices": _devices, "connections": raw_session_count, "cards": len(sessions), "session_stats": session_stats, "mtproto_unavailable": _mtproto_unavailable_on_host(), "web_raw_rows": web_raw_rows, "web_dropped_rows": web_dropped_rows, "web_session_drops": web_session_drops}
 
 
 @app.get("/api/active-users/{group_id:path}/details")
@@ -24216,6 +24408,20 @@ function toggleRowLink(btn){
     if(btn.textContent === 'Show link' || btn.textContent === 'Hide link' || btn.textContent === 'نمایش لینک' || btn.textContent === 'پنهان کردن لینک') btn.textContent = show ? (lang==='fa'?'پنهان کردن لینک':'Hide link') : (lang==='fa'?'نمایش لینک':'Show link');
   }
 }
+async function probeTelegramDc(btn){
+  const line = $m('tg-dc-probe-line');
+  if (btn) btn.disabled = true;
+  if (line) line.textContent = lang==='fa'?'در حال تست…':'Probing…';
+  try {
+    const r = await authenticatedFetch('/api/telegram/dc-probe', {method: 'POST'});
+    const d = await r.json();
+    if (line) line.textContent = d.summary || (d.ok ? 'DCs reachable' : 'DCs unreachable');
+    if (!d.ok) toast(lang==='fa'?'دیتاسنتر تلگرام در دسترس نیست':'Telegram DCs unreachable', true);
+  } catch(e) {
+    if (line) line.textContent = lang==='fa'?'تست ناموفق بود':'Probe failed';
+  }
+  if (btn) btn.disabled = false;
+}
 async function loadTgProxyCard(){
   const btn = $m('tg-proxy-refresh-btn');
   const body = $m('tg-proxy-body');
@@ -24247,6 +24453,11 @@ async function loadTgProxyCard(){
     if (d.domain === 'localhost') html += '<div style="color:var(--danger);font-size:0.85rem;margin-bottom:8px;">'+(lang==='fa'?'دامنه localhost قابل استفاده نیست':'localhost is not a usable domain')+'</div>';
     html += protoRow('MTProto', cardFor('mtproto', 'mtproxy', d.mtproxy_port));
     html += protoRow('WEB', cardFor('webproxy', 'webproxy', webPort));
+    if(d.webproxy && d.webproxy.root_error) html += '<div style="color:var(--danger);font-size:0.85rem;padding:2px 0 6px;">'+esc(String(d.webproxy.root_error))+'</div>';
+    if(d.webproxy && d.webproxy.root_child && d.webproxy.root_child.running === false) html += '<div style="color:var(--text-3);font-size:0.85rem;padding:2px 0 6px;">'+(lang==='fa'?'فرایند فرزند WEB در حال اجرا نیست':'WEB child process is not running')+'</div>';
+    if (d.web_profile_check && d.web_profile_check.checked_at && !d.web_profile_check.ok) { html += '<div style="color:var(--danger);font-size:0.85rem;padding:2px 0 6px;">' + esc((lang==='fa'?'عدم تطابق پروفایل WEB: ':'WEB profile mismatch: ') + (d.web_profile_check.error || (('wanted ' + (d.web_profile_check.wanted || []).length + ' live users, child has ' + (d.web_profile_check.live || []).length)))) + '</div>'; }
+    if (d.web_raw_session_row && d.web_raw_session_row.logged_at) { html += '<div style="color:var(--text-3);font-size:0.85rem;padding:2px 0 6px;direction:ltr;text-align:left;">' + esc('live WEB session row: user=' + (d.web_raw_session_row.user || '') + ' session_ref=' + (d.web_raw_session_row.session_ref || '') + ' state=' + (d.web_raw_session_row.state || '')) + '</div>'; }
+    html += '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 0;"><button class="btn btn-outline btn-sm" onclick="probeTelegramDc(this)">' + (lang==='fa'?'تست دسترسی به دیتاسنتر تلگرام':'Probe Telegram DCs') + '</button><span id="tg-dc-probe-line" style="color:var(--text-3);font-size:0.85rem;">' + (d.dc_probe && d.dc_probe.summary ? esc(d.dc_probe.summary) : '') + '</span></div>';
     if(d.tg_web_secret) html += '<div style="color:var(--text-3);font-size:0.85rem;padding:2px 0 6px;direction:ltr;text-align:left;">'+(lang==='fa'?'رمز پایه WEB: ':'WEB base secret: ')+esc(d.tg_web_secret)+' ('+esc(d.tg_web_secret_source||'')+')</div>';
     if(d.webproxy_shared_443) html += '<div style="color:var(--text-3);font-size:0.85rem;padding:2px 0 6px;">'+(lang==='fa'?'پورت 443 مشترک است — لینک جدا برای هر کاربر':'Port 443 is shared — each user has their own link')+'</div>';
     if(d.webproxy_link){ html += tgProxyLinkRow((lang==='fa'?'لینک وب‌پروکسی (پورت ':'WEB proxy link (port ') + esc(String(webPort)) + ')', d.webproxy_link); }
@@ -27918,6 +28129,7 @@ async def webproxy_forwarder(request: Request, token: str, rest: str):
     token = str(token or "").strip().lower()
     link = _web_link_for_token(token)
     if link is None:
+        _web_route_log(request, "")
         _warn_ip = ""
         try:
             _warn_ip = str((request.client.host if request.client else "") or "")
@@ -27947,8 +28159,10 @@ async def dynamic_xhttp_router(full_path: str, request: Request):
       - legacy (no mode):  <base_path>/<session_id>[/<seq>]         (kept for compatibility)
     """
     base_paths = set()
+    if full_path.startswith("api/v1/") and full_path != "api/v1/ws":
+        _web_route_log(request, _TELEMT_ROOT_CHILD_UID)
     if full_path.startswith("api/v1/"):
-        if full_path != "api/v1/ws":
+        if full_path not in ("api/v1/ws", "api/v1/session", "api/v1/up", "api/v1/down"):
             raise HTTPException(status_code=404, detail="Not Found")
         _bare_body = await request.body()
         _bare_query = request.url.query.encode("latin-1") if request.url.query else b""
