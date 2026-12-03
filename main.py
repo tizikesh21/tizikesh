@@ -639,6 +639,13 @@ def _oldest_active_web():
     return rows[0]
 
 
+def _root_web_quota_uid():
+    _oldest = _oldest_active_web()
+    if _oldest is None:
+        return ""
+    return str(_oldest.get("uid", "") or "")
+
+
 def _telemt_web_port_for_uid(uid):
     fn = _tg_fn("telemt_web_port")
     if fn is None:
@@ -7080,6 +7087,12 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(cleanup_telegram_create_steps())
     yield
     try:
+        _shutdown_forwarder_client = _FORWARDER_CLIENT
+        if _shutdown_forwarder_client is not None:
+            await _shutdown_forwarder_client.aclose()
+    except Exception:
+        pass
+    try:
         await _tg_call("telemt_stop_all")
     except Exception:
         pass
@@ -9082,6 +9095,39 @@ def _web_log_raw_session_row(status):
     logger.warning("WEB raw session row user=" + user + " session_ref=" + str(row.get("session_ref") or "") + " trace_session_id=" + str(row.get("trace_session_id") or "") + " client_ip=" + _WEB_RAW_SESSION_ROW["client_ip"] + " host=" + str(row.get("host") or "") + " carrier=" + str(row.get("carrier") or "") + " state=" + str(row.get("state") or ""))
 
 
+_FORWARDER_CLIENT = None
+_FORWARDER_CLIENT_LOOP = None
+
+
+def _forwarder_client():
+    global _FORWARDER_CLIENT, _FORWARDER_CLIENT_LOOP
+    loop = asyncio.get_running_loop()
+    if _FORWARDER_CLIENT is None or _FORWARDER_CLIENT_LOOP is not loop:
+        old = _FORWARDER_CLIENT
+        _FORWARDER_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(70.0, connect=10.0), follow_redirects=False, trust_env=False)
+        _FORWARDER_CLIENT_LOOP = loop
+        if old is not None:
+            async def _close_old_forwarder_client():
+                try:
+                    await old.aclose()
+                except Exception:
+                    pass
+            try:
+                loop.create_task(_close_old_forwarder_client())
+            except Exception:
+                pass
+    return _FORWARDER_CLIENT
+
+
+async def _forwarder_client_reset():
+    global _FORWARDER_CLIENT, _FORWARDER_CLIENT_LOOP
+    old = _FORWARDER_CLIENT
+    _FORWARDER_CLIENT = None
+    _FORWARDER_CLIENT_LOOP = None
+    if old is not None:
+        await old.aclose()
+
+
 async def _forward_http_to_telemt(request, uid, upstream_path, upstream_query=b"", body=b"", quota_uid=None):
     _web_route_log(request, quota_uid or uid)
     host = get_domain(request)
@@ -9096,15 +9142,25 @@ async def _forward_http_to_telemt(request, uid, upstream_path, upstream_query=b"
     headers = _forwarder_headers(request, host, client_ip)
     if body:
         _web_live_observe(quota_uid or uid, len(body), 0)
-    timeout = httpx.Timeout(70.0, connect=10.0)
     try:
-        client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False)
+        client = _forwarder_client()
         req = client.build_request(request.method, upstream, headers=headers, content=body)
         resp = await client.send(req, stream=True)
     except httpx.TimeoutException:
         return JSONResponse(status_code=504, content={"ok": False, "detail": "upstream WEB proxy timed out"})
-    except Exception as exc:
-        return JSONResponse(status_code=502, content={"ok": False, "detail": "upstream WEB proxy error: " + str(exc)})
+    except Exception:
+        try:
+            await _forwarder_client_reset()
+        except Exception:
+            pass
+        try:
+            client = _forwarder_client()
+            req = client.build_request(request.method, upstream, headers=headers, content=body)
+            resp = await client.send(req, stream=True)
+        except httpx.TimeoutException:
+            return JSONResponse(status_code=504, content={"ok": False, "detail": "upstream WEB proxy timed out"})
+        except Exception as exc:
+            return JSONResponse(status_code=502, content={"ok": False, "detail": "upstream WEB proxy error: " + str(exc)})
     resp_headers = {k: v for k, v in resp.headers.items() if k.lower() not in _FORWARDER_HOP_BY_HOP}
     status = resp.status_code
     if body and status < 400:
@@ -9124,10 +9180,6 @@ async def _forward_http_to_telemt(request, uid, upstream_path, upstream_query=b"
         finally:
             try:
                 await resp.aclose()
-            except Exception:
-                pass
-            try:
-                await client.aclose()
             except Exception:
                 pass
             if total["down"] and status < 400:
@@ -17117,7 +17169,7 @@ async def websocket_tunnel_custom_path(websocket: WebSocket, full_path: str):
         await websocket.close(code=1008)
         return
     if parts == ["api", "v1", "ws"]:
-        await _forward_ws_to_telemt(websocket, _TELEMT_ROOT_CHILD_UID, "/api/v1/ws")
+        await _forward_ws_to_telemt(websocket, _TELEMT_ROOT_CHILD_UID, "/api/v1/ws", quota_uid=_root_web_quota_uid())
         return
     _first = parts[0].strip().lower()
     if _webproxy_valid_token(_first):
@@ -28166,7 +28218,7 @@ async def dynamic_xhttp_router(full_path: str, request: Request):
             raise HTTPException(status_code=404, detail="Not Found")
         _bare_body = await request.body()
         _bare_query = request.url.query.encode("latin-1") if request.url.query else b""
-        return await _forward_http_to_telemt(request, _TELEMT_ROOT_CHILD_UID, "/" + full_path, _bare_query, body=_bare_body)
+        return await _forward_http_to_telemt(request, _TELEMT_ROOT_CHILD_UID, "/" + full_path, _bare_query, body=_bare_body, quota_uid=_root_web_quota_uid())
     if request.method in ("GET", "HEAD") and re.fullmatch(r"(?:[0-9a-f]{12}|[0-9a-f]{24})", full_path or ""):
         _bare_token = full_path.strip().lower()
         _bare_link = _web_link_for_token(_bare_token)
