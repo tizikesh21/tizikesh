@@ -49,7 +49,7 @@ TELEMT_VERSION = "3.5.17"
 _TELEMT_DEFAULT_BIN = "/usr/local/bin/telemt"
 _TELEMT_DEFAULT_DIR = "/data/telemt"
 _TELEMT_LOG_MAX = 500
-_TELEMT_WEB_SESSION_LIMIT = 1000
+_TELEMT_WEB_SESSION_LIMIT = 200
 _TELEMT_BACKOFF = (1, 2, 5, 10, 30)
 _TELEMT_MAX_FAILURES = 5
 _TELEMT_FAILURE_WINDOW = 60.0
@@ -3871,6 +3871,48 @@ async def telemt_web_sync_profiles(uid, profiles, host):
         fields["profiles"] = wanted
         entry["root_error"] = ""
         return True
+
+
+async def telemt_web_verify_profiles(uid, profiles, host):
+    key = str(uid)
+    entry = _TELEMT_WEB.get(key)
+    wanted = {}
+    for item in sorted(profiles or [], key=lambda row: str(row.get("uid") or "")):
+        item_secret = str(item.get("secret_hex") or "").lower()
+        if not _valid_secret_hex(item_secret):
+            return {"ok": False, "wanted": [], "live": [], "missing": [], "extra": [], "host": str(host or ""), "live_hosts": [], "error": "WEB secret for uid " + str(item.get("uid") or "") + " is invalid: WEB secret must be 32 hex characters"}
+        wanted[_telemt_username(str(item.get("uid") or ""))] = item
+    wanted_users = sorted(wanted)
+    if entry is None:
+        return {"ok": False, "wanted": wanted_users, "live": [], "missing": wanted_users, "extra": [], "host": str(host or ""), "live_hosts": [], "error": "no telemt WEB child for uid " + key}
+    status, payload = await _telemt_api_async(entry["api_port"], entry["token"], "GET", "/v1/config")
+    if status != 200 or not payload.get("ok"):
+        return {"ok": False, "wanted": wanted_users, "live": [], "missing": wanted_users, "extra": [], "host": str(host or ""), "live_hosts": [], "error": "telemt config read failed: " + _telemt_api_error(payload)}
+    try:
+        vhosts = list(((payload.get("data") or {}).get("web") or {}).get("vhosts") or [])
+    except (AttributeError, TypeError):
+        return {"ok": False, "wanted": wanted_users, "live": [], "missing": wanted_users, "extra": [], "host": str(host or ""), "live_hosts": [], "error": "telemt config has no web vhosts"}
+    live_hosts = []
+    live_users = set()
+    for vhost in vhosts:
+        if not isinstance(vhost, dict):
+            continue
+        vhost_host = str(vhost.get("host", "") or "")
+        if vhost_host:
+            live_hosts.append(vhost_host)
+        if vhost_host.lower() == str(host or "").strip().lower():
+            for row in vhost.get("profiles") or []:
+                if isinstance(row, dict) and row.get("user"):
+                    live_users.add(str(row.get("user")))
+    live = sorted(live_users)
+    missing = sorted(set(wanted_users) - live_users)
+    extra = sorted(live_users - set(wanted_users))
+    ok = not missing and not extra
+    error = ""
+    if not ok:
+        error = "telemt WEB profile mismatch: live profiles are " + ",".join(live) + " instead of " + ",".join(wanted_users)
+        _LOG.warning("telemt WEB profile mismatch for uid %s host %s: wanted %s live %s missing %s extra %s", key, str(host or ""), ",".join(wanted_users), ",".join(live), ",".join(missing), ",".join(extra))
+    return {"ok": ok, "wanted": wanted_users, "live": live, "missing": missing, "extra": extra, "host": str(host or ""), "live_hosts": sorted(set(live_hosts)), "error": error}
 
 
 async def telemt_web_status(uid):
