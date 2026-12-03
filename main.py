@@ -12,6 +12,7 @@ import time
 import re
 import random
 import base64
+import functools
 import gzip
 import ipaddress
 import socket
@@ -102,6 +103,14 @@ STABLE_VERSION = "1.5.8"
 USER_MAX_SESSIONS = {}
 USER_NAMES = {}
 _ACTIVE_LAST = {}
+_W7_SESSION_EVENT_SEEN_MAX = 4096
+_W7_SESSION_EVENT_RETENTION_DAYS = 90
+_W7_WEB_STATUS_TTL_SECONDS = 5.0
+_W7_BPS_MIN_INTERVAL_SECONDS = 2.5
+_W7_PROXY_IDLE_SECONDS = 300.0
+_W7_WEB_SESSION_LIMIT = 1000
+_W7_WEB_SESSION_IP_KEYS = ("client_ip", "remote_ip", "ip", "peer_ip", "client")
+_W7_WEB_SCHEMA_WARNED = set()
 KEEP_ALIVE_STATE = {"last_attempt": "", "last_ok": "", "last_error": "", "consecutive_failures": 0, "total_attempts": 0, "total_success": 0, "last_targets_ok": 0, "last_targets_total": 0}
 KEEP_ALIVE_TARGETS_EXTRA = [t.strip() for t in os.environ.get("KEEP_ALIVE_TARGETS", "").split(",") if t.strip()]
 KEEP_ALIVE_MAX_RETRIES = 3
@@ -149,6 +158,8 @@ _WEB_BASE_SECRET_HEX = ""
 _WEB_BASE_SECRET_SOURCE = ""
 TELEMT_HEALTH = {"available": False, "mtproto": False, "web": False, "error": ""}
 _TELEMT_WEB_STATUS_CACHE = {}
+_TELEMT_WEB_STATUS_META = {"updated_at": 0.0, "error": ""}
+_TELEMT_WEB_CACHE_STALE_S = 30
 _TELEMT_PROVISIONED = {"web": set(), "mtproto": set()}
 _TELEMT_MTPROTO_STATS = {}
 _TELEMT_MTPROTO_GENERATION = 0
@@ -157,14 +168,17 @@ _TELEMT_WEB_GENERATION = 0
 _TELEMT_WEB_FALLBACK = {"active": False, "streak": 0, "runtime_up": 0, "runtime_down": 0, "runtime_up_bps": 0, "runtime_down_bps": 0, "since": ""}
 _TELEMT_WEB_RUNTIME_LAST = {}
 _WEB_TOKEN_CHARGED = {}
+_WEB_LIVE_BYTES = {}
+_WEB_LIVE_LAST = {}
+_WEB_SESSION_STARTED = {}
+_BARE_WEB_METER = {"up": 0, "down": 0, "requests": 0}
 _TELEMT_ROOT_PROFILE_KEY = ""
 _TELEMT_ROOT_CHILD_UID = "legacy-root"
 _WEB_TOKEN_ALIASES = {}
-_TELEMT_ROOT_CHILD_TOKEN = "legacy-root"
+_TELEMT_ROOT_CHILD_TOKEN = os.environ.get("TELEMT_ROOT_CHILD_TOKEN", "").strip() or secrets.token_hex(24)
 _TELEMT_ROOT_SYNC_LOCK = asyncio.Lock()
 _TELEMT_ROOT_SYNC_STATE = {"last_attempt": 0.0, "last_error": "", "last_key": ""}
 _TELEMT_ROOT_SYNC_COOLDOWN_SECONDS = 120.0
-_LAST_PUBLIC_DOMAIN = ""
 _PROXY_CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 
 
@@ -367,7 +381,13 @@ def _web_link(host, token, link=None, port=None):
         secret = _web_link_secret_for_link(link, port)
     except ValueError:
         return ""
-    return "tg://webproxy?server=" + _web_link_server(host, token, link, port) + "&secret=" + secret
+    built = "tg://webproxy?server=" + _web_link_server(host, token, link, port) + "&secret=" + secret
+    try:
+        _webproxy_assert_emitted_link(built, host, _web_link_use_port(link, port), token)
+    except ValueError as exc:
+        logger.error("WEB link self-check failed: " + str(exc))
+        return ""
+    return built
 
 
 def _web_link_https(host, token, link=None, port=None):
@@ -380,7 +400,13 @@ def _web_link_https(host, token, link=None, port=None):
         secret = _web_link_secret_for_link(link, port)
     except ValueError:
         return ""
-    return "https://t.me/webproxy?server=" + _web_link_server(host, token, link, port) + "&secret=" + secret
+    built = "https://t.me/webproxy?server=" + _web_link_server(host, token, link, port) + "&secret=" + secret
+    try:
+        _webproxy_assert_emitted_link(built, host, _web_link_use_port(link, port), token)
+    except ValueError as exc:
+        logger.error("WEB link self-check failed: " + str(exc))
+        return ""
+    return built
 
 
 def _web_capability_for_client_secret(host, base_path, client_secret):
@@ -585,17 +611,11 @@ def _live_proxy_unflushed_bytes(uid):
         if link is None or str(link.get("uid") or "") != str(uid):
             continue
         total += max(0, int(s.get("bytes_up", 0) or 0) + int(s.get("bytes_down", 0) or 0) - int(s.get("bytes_flushed", 0) or 0))
-    if str(uid) not in _TELEMT_WEB_STATS:
+    web_base = _TELEMT_WEB_STATS.get(str(uid))
+    if isinstance(web_base, dict):
         try:
-            username_fn = _tg_fn("telemt_web_username")
-            username = str(username_fn(uid)) if username_fn is not None else ""
-            status = _telemt_web_status_cached(_TELEMT_ROOT_CHILD_UID)
-            rows = _telemt_web_sessions_value(status)
-            if username and isinstance(rows, list):
-                for row in rows:
-                    if isinstance(row, dict) and str(row.get("user") or "") == username:
-                        total += max(0, int(row.get("bytes_up", 0) or 0) + int(row.get("bytes_down", 0) or 0) - int(row.get("bytes_flushed", 0) or 0))
-        except Exception:
+            total += max(0, int(web_base.get("telemt") or 0) - int(_WEB_TOKEN_CHARGED.get(str(uid)) or 0))
+        except (TypeError, ValueError):
             pass
     return total
 
@@ -636,6 +656,30 @@ def _telemt_web_status_cached(uid):
     return entry[0] if isinstance(entry, tuple) else {}
 
 
+def _web_session_client_ip(row, uid=""):
+    if not isinstance(row, dict):
+        return ""
+    for _key in _W7_WEB_SESSION_IP_KEYS:
+        _value = str(row.get(_key) or "").strip()
+        if _value:
+            return _normalize_client_ip(_value)
+    _warn_key = str(uid or "")
+    if _warn_key not in _W7_WEB_SCHEMA_WARNED:
+        _W7_WEB_SCHEMA_WARNED.add(_warn_key)
+        logger.warning("WEB session row for uid " + _warn_key + " carries no recognised client IP key")
+    return ""
+
+
+def _telemt_live_connections_fallback(uid, protocol):
+    if protocol != "webproxy":
+        return 0
+    _entry = _TELEMT_WEB_STATS.get(str(uid)) or {}
+    try:
+        return max(0, int(_entry.get("current_connections") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _telemt_web_sessions_value(status):
     rows = (status or {}).get("session_rows")
     if isinstance(rows, list):
@@ -649,12 +693,31 @@ def _telemt_web_sessions_value(status):
 
 
 async def _telemt_refresh_web_status():
+    _cached = _TELEMT_WEB_STATUS_CACHE.get(_TELEMT_ROOT_CHILD_UID)
+    if isinstance(_cached, tuple) and len(_cached) == 2:
+        try:
+            if time.monotonic() - float(_cached[1] or 0) < _W7_WEB_STATUS_TTL_SECONDS:
+                return
+        except (TypeError, ValueError):
+            pass
     try:
         status = await _tg_call("telemt_web_status", _TELEMT_ROOT_CHILD_UID)
-    except Exception:
-        status = None
+    except Exception as exc:
+        _TELEMT_WEB_STATUS_META["error"] = str(exc)
+        return
     if isinstance(status, dict):
         _TELEMT_WEB_STATUS_CACHE[_TELEMT_ROOT_CHILD_UID] = (status, time.monotonic())
+        _TELEMT_WEB_STATUS_META["updated_at"] = time.monotonic()
+        _TELEMT_WEB_STATUS_META["error"] = ""
+    else:
+        _TELEMT_WEB_STATUS_META["error"] = "telemt WEB API did not return a status"
+
+
+def _telemt_web_cache_state():
+    updated_at = float(_TELEMT_WEB_STATUS_META.get("updated_at") or 0)
+    age_s = int(time.monotonic() - updated_at)
+    error = str(_TELEMT_WEB_STATUS_META.get("error") or "")
+    return age_s, error, bool(age_s > _TELEMT_WEB_CACHE_STALE_S or error)
 
 
 def _web_sessions_for_uid(uid):
@@ -665,6 +728,12 @@ def _web_sessions_for_uid(uid):
         return rows if len(active) == 1 else 0
     if not isinstance(rows, list):
         return []
+    if not rows:
+        _raw_status = _telemt_web_status_cached(_TELEMT_ROOT_CHILD_UID)
+        if not isinstance(_raw_status, dict) or not _raw_status.get("enabled"):
+            _fallback_count = _telemt_live_connections_fallback(uid, "webproxy")
+            if _fallback_count > 0:
+                return _fallback_count
     username_fn = _tg_fn("telemt_web_username")
     username = str(username_fn(uid)) if username_fn is not None else ""
     if not username:
@@ -931,7 +1000,7 @@ async def _mtproto_verify_live_tls(link):
 
 async def _telemt_sync_link(link, previous=None):
     if link is None:
-        return
+        return False, "no link to sync"
     uid = str(link.get("uid", ""))
     protocol = (link.get("protocol") or "")
     prev_protocol = str((previous or {}).get("protocol") or "") if previous else ""
@@ -950,7 +1019,12 @@ async def _telemt_sync_link(link, previous=None):
                 await _telemt_remove_mtproto(uid)
         if protocol == "webproxy":
             await _telemt_sync_root_vhost()
-        return
+            web_error = ""
+            if isinstance(WEBPROXY_STATE.get("child_errors"), dict):
+                web_error = str(WEBPROXY_STATE["child_errors"].get(_TELEMT_ROOT_CHILD_UID) or "")
+            if web_error:
+                return False, web_error
+        return True, ""
     relevant = ("webproxy_token", "webproxy_secret_enc", "port", "mtproto_variant", "mtproto_domain", "max_connections", "limit_bytes", "expires_at", "active", "protocol")
     changed = False
     if previous is None:
@@ -961,8 +1035,18 @@ async def _telemt_sync_link(link, previous=None):
                 changed = True
                 break
     if protocol == "webproxy":
-        await _web_migrate_legacy_secret(link)
+        try:
+            await _web_migrate_legacy_secret(link)
+        except Exception as exc:
+            logger.error("telemt WEB secret migration failed for " + uid + ": " + str(exc))
+            return False, str(exc)
         await _telemt_sync_root_vhost()
+        web_error = ""
+        if isinstance(WEBPROXY_STATE.get("child_errors"), dict):
+            web_error = str(WEBPROXY_STATE["child_errors"].get(_TELEMT_ROOT_CHILD_UID) or "")
+        if web_error:
+            return False, web_error
+        return True, ""
     elif protocol == "mtproto":
         provisioned = uid in _TELEMT_PROVISIONED["mtproto"]
         if changed or not provisioned:
@@ -970,6 +1054,9 @@ async def _telemt_sync_link(link, previous=None):
                 await _telemt_provision_mtproto(link)
             except Exception as exc:
                 logger.error("telemt MTProto provisioning failed for " + uid + ": " + str(exc))
+                return False, str(exc)
+        return True, ""
+    return True, ""
 PROXY_START_ERRORS = {"socks": "", "mtproxy": "", "http": ""}
 VALID_PROTOCOLS = (
     "vless-ws", "xhttp-packet-up", "xhttp-stream-up", "xhttp-stream-one", "xhttp-auto",
@@ -1170,8 +1257,8 @@ def validate_transport_fields(body):
         raw = str(body.get("alpn") or "").strip()
         if raw and raw.lower() not in ("smart", "none"):
             parts = [part.strip() for part in raw.split(",") if part.strip()]
-            if not parts or any(part not in ("h2", "http/1.1", "h3") for part in parts):
-                raise HTTPException(status_code=400, detail="Invalid alpn: use smart, none, h2, http/1.1 or h3")
+            if not parts or any(part not in ("h2", "http/1.1") for part in parts):
+                raise HTTPException(status_code=400, detail="Invalid alpn: use smart, none, h2 or http/1.1")
     if "port" in body and body.get("port") not in (None, ""):
         try:
             port_value = int(body.get("port"))
@@ -1271,7 +1358,10 @@ def effective_alpn(link, protocol=""):
         return None
     if raw == "" or raw.lower() == "smart":
         return ALPN_SMART_VALUE
-    return raw
+    parts = [part.strip() for part in raw.split(",") if part.strip() and part.strip().lower() != "h3"]
+    if not parts:
+        return None
+    return ",".join(parts)
 
 
 ECH_PRESETS = (
@@ -1386,6 +1476,13 @@ def validate_doh_url(url):
         return False
     if not re.match(r"^[A-Za-z0-9.-]+$", host) or ".." in host:
         return False
+    if host.lower() == "localhost":
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
     return True
 
 
@@ -1659,6 +1756,7 @@ def _xhttp_add_up(sess, n):
     if c:
         c["bytes"] = c.get("bytes", 0) + n
         c["bytes_up"] = c.get("bytes_up", 0) + n
+        c["last_active"] = time.time()
 
 
 def parse_outbound_proxy(line):
@@ -1720,7 +1818,7 @@ TRUSTED_PROXY_IPS = set(
     ip.strip() for ip in os.environ.get("TRUSTED_PROXY_IPS", "127.0.0.1,::1").split(",") if ip.strip()
 )
 
-_LOGIN_FAILURES = {"count": 0, "locked_until": 0.0}
+_LOGIN_FAILURES = {"count": 0, "locked_until": 0.0, "window_start": 0.0}
 _LOGIN_LOCK = asyncio.Lock()
 
 
@@ -1763,7 +1861,11 @@ def _real_ip_from_peer_and_headers(peer: str, get_header):
             if parsed.is_global and not _is_trusted_proxy(candidate):
                 return candidate
         if chain:
-            return chain[0]
+            try:
+                ipaddress.ip_address(chain[0])
+                return chain[0]
+            except ValueError:
+                return peer
     for header_name in ("cf-connecting-ip", "x-real-ip"):
         header_value = get_header(header_name)
         if header_value:
@@ -1875,19 +1977,28 @@ CONFIG = {
     "secret_key": os.environ.get("SECRET_KEY", secrets.token_urlsafe(32)),
     "jwt_algorithm": "HS256",
     "jwt_expire_minutes": 60,
+    "jwt_absolute_max_hours": 24,
     "db_path": os.environ.get("DB_PATH", "/data/panel.db"),
     "admin_password": os.environ.get("ADMIN_PASSWORD", ""),
     "database_url": os.environ.get("DATABASE_URL", ""),
 }
+_PROXY_FERNET_PRIMARY = None
+
+
 def get_proxy_fernet():
+    global _PROXY_FERNET_PRIMARY
+    if _PROXY_FERNET_PRIMARY is not None:
+        return _PROXY_FERNET_PRIMARY
     if Fernet is None:
         raise RuntimeError("Proxy password encryption is unavailable")
     env_key = os.environ.get("PROXY_ENCRYPTION_KEY", "").strip()
     if env_key:
-        return Fernet(env_key.encode())
-    raw = hashlib.sha256(CONFIG["secret_key"].encode()).digest()
-    derived = base64.urlsafe_b64encode(raw)
-    return Fernet(derived)
+        try:
+            _PROXY_FERNET_PRIMARY = Fernet(env_key.encode())
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError("PROXY_ENCRYPTION_KEY is not a valid Fernet key: it must be a URL-safe base64 encoding of 32 random bytes (generate one with Fernet.generate_key()). " + str(exc))
+        return _PROXY_FERNET_PRIMARY
+    return _proxy_fernet_legacy()
 
 
 def encrypt_proxy_password(plain):
@@ -1897,15 +2008,24 @@ def encrypt_proxy_password(plain):
 
 
 def decrypt_proxy_password(stored):
+    global _PROXY_LEGACY_FALLBACK_WARNED
     if not stored:
         return ""
     value = str(stored)
     if value.startswith("gAAAAA"):
         try:
             return get_proxy_fernet().decrypt(value.encode()).decode()
+        except Exception:
+            pass
+        try:
+            plain = _proxy_fernet_legacy().decrypt(value.encode()).decode()
         except Exception as e:
             logger.error(f"Failed to decrypt proxy password: {e}")
             return ""
+        if not _PROXY_LEGACY_FALLBACK_WARNED:
+            _PROXY_LEGACY_FALLBACK_WARNED = True
+            logger.warning("A stored proxy password decrypted only with the legacy SECRET_KEY-derived key: this deployment still relies on the legacy key for some stored passwords")
+        return plain
     logger.warning("Legacy plaintext proxy password encountered, run migration")
     return value
 
@@ -2015,11 +2135,10 @@ TIMEZONE_OFFSET = 0.0
 KEEP_ALIVE_ENABLED = True
 KEEP_ALIVE_MODE = "simple"
 
+def local_now():
+    return datetime.now(UTC) + timedelta(hours=TIMEZONE_OFFSET)
+
 traffic_buffer_lock = asyncio.Lock()
-traffic_buffer = {
-    "hourly": defaultdict(int),
-    "daily": defaultdict(int),
-}
 
 LINKS: dict = {}
 LINKS_LOCK = asyncio.Lock()
@@ -2617,6 +2736,7 @@ async def stable_account(uid, conn_id, n, gate, direction):
                 connections[conn_id]["bytes_up"] = connections[conn_id].get("bytes_up", 0) + n
             else:
                 connections[conn_id]["bytes_down"] = connections[conn_id].get("bytes_down", 0) + n
+            connections[conn_id]["last_active"] = time.time()
             if gate is not None:
                 connections[conn_id]["quota_gate"] = gate
     return True
@@ -2738,11 +2858,6 @@ async def handle_trojan_ws(websocket, link, uuid, client_ip, conn_id, first_chun
         await websocket.close(code=1008, reason="access to private network denied")
         return
     gate = QuotaGate(uuid)
-    if initial_payload:
-        await gate.add(len(initial_payload))
-        if not await gate.check():
-            await websocket.close(code=1008, reason="quota exceeded")
-            return
     if command == 0x03:
         if not link.get("udp_enabled", True):
             await websocket.close(code=1008, reason="udp disabled")
@@ -3207,6 +3322,8 @@ async def handle_ss_ws(websocket, link, uuid, client_ip, conn_id, first_chunk):
         try:
             writer.write(initial_payload)
             await writer.drain()
+            stats["total_bytes"] += len(initial_payload)
+            stats["upload_bytes"] += len(initial_payload)
         except Exception:
             await websocket.close(code=1011, reason="upstream failed")
             return
@@ -3234,7 +3351,7 @@ def generate_vmess_link(uid, remark="SulgX", address=None, extra=None, server_do
     path = get_effective_path(extra) if extra else DEFAULT_PATH
     path = path.replace("{uid}", uid)
     if extra and extra.get("random_path", False):
-        path = "/" + secrets.token_hex(4) + path
+        path = "/" + _random_path_prefix(uid) + path
     sni = (extra.get("custom_sni") or domain) if extra else domain
     host = (extra.get("custom_host") or domain) if extra else domain
     fingerprint = (extra.get("fingerprint") or extra.get("custom_fp") or "chrome") if extra else "chrome"
@@ -3263,7 +3380,7 @@ def generate_trojan_link(uid, remark="SulgX", address=None, extra=None, server_d
     path = get_effective_path(extra) if extra else DEFAULT_PATH
     path = path.replace("{uid}", uid)
     if extra and extra.get("random_path", False):
-        path = "/" + secrets.token_hex(4) + path
+        path = "/" + _random_path_prefix(uid) + path
     sni = (extra.get("custom_sni") or domain) if extra else domain
     host = (extra.get("custom_host") or domain) if extra else domain
     fingerprint = (extra.get("fingerprint") or extra.get("custom_fp") or "chrome") if extra else "chrome"
@@ -3301,7 +3418,7 @@ def generate_ss_link(uid, remark="SulgX", address=None, extra=None, server_domai
     path = get_effective_path(extra) if extra else DEFAULT_PATH
     path = path.replace("{uid}", uid)
     if extra and extra.get("random_path", False):
-        path = "/" + secrets.token_hex(4) + path
+        path = "/" + _random_path_prefix(uid) + path
     sni = (extra.get("custom_sni") or domain) if extra else domain
     host = (extra.get("custom_host") or domain) if extra else domain
     port = extra.get("port", 443) if extra else 443
@@ -3332,7 +3449,7 @@ def _webproxy_conflict(port, exclude_uid=""):
 
 def _webproxy_valid_token(value):
     text = str(value or "").strip().lower()
-    return len(text) == 12 and all(c in "0123456789abcdef" for c in text)
+    return len(text) in (12, 24) and all(c in "0123456789abcdef" for c in text)
 
 
 def _webproxy_token_conflict(token, exclude_uid=""):
@@ -3360,7 +3477,7 @@ def _webproxy_secret_conflict(secret_hex, exclude_uid=""):
 
 def _webproxy_new_token(exclude_uid=""):
     for _attempt in range(64):
-        token = secrets.token_hex(6)
+        token = secrets.token_hex(12)
         if _webproxy_token_conflict(token, exclude_uid) is None:
             return token
     raise RuntimeError("could not allocate a unique WEB proxy token")
@@ -3646,10 +3763,10 @@ def _proxy_liveness_state(protocol, link):
             port = 443
         if port == int(WEBPROXY_PUBLIC_PORT):
             return True, "running", ""
+        if _web_port_is_fronted(port):
+            return True, "running", ""
         if _is_single_port_host():
             return False, "disabled", "WEB proxy link port " + str(port) + " is not reachable on this single-port host: only port 443 works here (the bridge rides the panel HTTPS port). Recreate this inbound on port 443 to get a working tg://webproxy link."
-        if _web_port_is_fronted(port):
-            return False, "disabled", _proxy_disabled_reason("webproxy")
         err = _WEB_BRIDGE_ERRORS.get(port, "")
         if err:
             return False, "listener_failed", "WEB bridge failed on port " + str(port) + ": " + err
@@ -3753,7 +3870,7 @@ def _proxy_inbound_disabled_reason(link):
             port = 443
         if port != int(WEBPROXY_PUBLIC_PORT):
             if _web_port_is_fronted(port):
-                return _proxy_disabled_reason("webproxy")
+                return ""
             if _is_single_port_host():
                 return "WEB proxy link port " + str(port) + " is not reachable on this single-port host: only port 443 works here (the bridge rides the panel HTTPS port). Recreate this inbound on port 443 to get a working tg://webproxy link."
             err = _WEB_BRIDGE_ERRORS.get(port, "")
@@ -4492,7 +4609,7 @@ async def _telemt_mtproto_sync_once():
         base["active_unique_ips"] = active_unique_ips
         if residual > 0:
             try:
-                await consume_quota_partial(uid, residual)
+                await account_web(uid, 0, residual)
             except Exception:
                 pass
     try:
@@ -4503,6 +4620,19 @@ async def _telemt_mtproto_sync_once():
             _cur_extras = sorted(str(item) for item in (_current_tls[1] or []))
             if _cur_primary != _tls_primary or _cur_extras != sorted(_tls_extras):
                 await _tg_call("telemt_mtproto_set_tls", _tls_primary, _tls_extras)
+            _live_tls_set = {str(_current_tls[0] or "").strip().lower()}
+            for _tls_item in _current_tls[1] or []:
+                _live_tls_set.add(str(_tls_item or "").strip().lower())
+            _live_tls_set.discard("")
+            for _tls_link in rows:
+                if str(_tls_link.get("mtproto_variant") or "dd").strip().lower() != "faketls":
+                    _tls_link["mtproto_tls_warning"] = ""
+                    continue
+                _tls_domain = str(_tls_link.get("mtproto_domain") or "").strip().lower()
+                if not _tls_domain or _tls_domain in _live_tls_set:
+                    _tls_link["mtproto_tls_warning"] = ""
+                else:
+                    _tls_link["mtproto_tls_warning"] = "Fake-TLS domain " + _tls_domain + " is not in the telemt MTProto child TLS set (" + ", ".join(sorted(_live_tls_set)) + "); the ee link will be dropped by the child until the domain is applied."
     except Exception:
         pass
     try:
@@ -4533,6 +4663,12 @@ async def _telemt_web_sync_once():
     global _TELEMT_WEB_GENERATION
     if tgproxy is None:
         return
+    if isinstance(WEBPROXY_STATE.get("child_errors"), dict) and WEBPROXY_STATE["child_errors"].get(_TELEMT_ROOT_CHILD_UID):
+        if time.monotonic() - float(_TELEMT_ROOT_SYNC_STATE.get("last_attempt") or 0) >= 60.0:
+            try:
+                await _telemt_sync_root_vhost()
+            except Exception:
+                pass
     gen_fn = _tg_fn("telemt_web_generation")
     gen = 0
     if gen_fn is not None:
@@ -4547,6 +4683,7 @@ async def _telemt_web_sync_once():
     runtime_up = 0
     runtime_down = 0
     runtime_ok = False
+    status = None
     try:
         status = await _tg_call("telemt_web_status", _TELEMT_ROOT_CHILD_UID)
         if isinstance(status, dict) and status.get("enabled"):
@@ -4555,6 +4692,10 @@ async def _telemt_web_sync_once():
             runtime_ok = True
     except Exception:
         runtime_ok = False
+    if isinstance(status, dict):
+        _TELEMT_WEB_STATUS_CACHE[_TELEMT_ROOT_CHILD_UID] = (status, time.monotonic())
+        _TELEMT_WEB_STATUS_META["updated_at"] = time.monotonic()
+        _TELEMT_WEB_STATUS_META["error"] = ""
     now = time.monotonic()
     prev_runtime = _TELEMT_WEB_RUNTIME_LAST.get("sample")
     runtime_delta = 0
@@ -4602,16 +4743,16 @@ async def _telemt_web_sync_once():
         delta_telemt = total - base["telemt"]
         total_moved += max(0, delta_telemt)
         residual = delta_telemt - (counted - base["counted"])
-        dt_sync = max(now - float(base.get("last_sync") or now), 0.001)
         base["telemt"] = total
         base["counted"] = counted
         base["current_connections"] = current_connections
         base["active_unique_ips"] = active_unique_ips
-        base["total_bps"] = max(0, int(delta_telemt / dt_sync)) if delta_telemt > 0 else 0
+        base["total_bps"] = 0
         base["last_sync"] = now
         if residual > 0:
             try:
-                await consume_quota_partial(uid, residual)
+                await account_web(uid, 0, residual)
+                base["counted"] = int(_WEB_TOKEN_CHARGED.get(uid) or 0)
             except Exception:
                 pass
     window_fallback = bool(runtime_ok and runtime_delta > 0 and total_moved == 0 and rows and not fresh)
@@ -4641,6 +4782,8 @@ def proxy_link_for_uid(uid, protocol, host, port, variant="dd", domain="www.goog
         if protocol == "webproxy":
             if not stored.get("active"):
                 return ""
+            if not _proxy_inbound_enabled(merged):
+                return ""
         elif not _proxy_inbound_enabled(merged):
             return ""
     if protocol in ("socks5", "mtproto", "http-proxy"):
@@ -4657,6 +4800,8 @@ def proxy_link_for_uid(uid, protocol, host, port, variant="dd", domain="www.goog
     if protocol == "mtproto":
         if tgproxy is None:
             return ""
+        if variant == "faketls" and str(stored.get("mtproto_tls_warning") or "").strip():
+            variant = "dd"
         return tgproxy.mtproxy_link_for_uid(host, use_port, uid, variant, domain)
     if protocol == "webproxy":
         token = str(token or "").strip().lower()
@@ -4703,7 +4848,7 @@ def proxy_links_for_link(link, host):
             out["variants"] = tgproxy.mtproxy_links_for_uid(_tcp_host, _tcp_port, uid, domain)
         out["variant"] = variant
     if protocol == "webproxy":
-        if token and link.get("active"):
+        if token and link.get("active") and _link_enabled:
             try:
                 out["all_ports"] = [{"port": port, "token": token, "secret": _web_link_secret_for_link(link, port), "link": _web_link(host, token, link, port), "link_https": _web_link_https(host, token, link, port)}]
             except ValueError:
@@ -4724,7 +4869,7 @@ def proxy_links_for_link(link, host):
     if protocol == "webproxy":
         out["port"] = port
         out["webproxy_token"] = token
-        if token and link.get("active"):
+        if token and link.get("active") and _link_enabled:
             try:
                 out["secret"] = _web_link_secret_for_link(link, port)
                 out["link_https"] = _web_link_https(host, token, link, port)
@@ -4830,6 +4975,8 @@ if CONFIG["database_url"] and HAS_POSTGRES:
                 );
                 CREATE TABLE IF NOT EXISTS hourly_traffic (hour TEXT PRIMARY KEY, bytes BIGINT DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS session_events (id SERIAL PRIMARY KEY, conn_id TEXT NOT NULL, uid TEXT DEFAULT '', ip TEXT DEFAULT '', inbound TEXT DEFAULT '', transport TEXT DEFAULT '', started_at TEXT NOT NULL, ended_at TEXT DEFAULT '', bytes_up BIGINT DEFAULT 0, bytes_down BIGINT DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS idx_session_events_started_at ON session_events (started_at);
+                CREATE INDEX IF NOT EXISTS idx_session_events_ip ON session_events (ip);
                 CREATE TABLE IF NOT EXISTS daily_traffic (day TEXT PRIMARY KEY, bytes BIGINT DEFAULT 0, uid TEXT DEFAULT '');
                 CREATE TABLE IF NOT EXISTS custom_addresses (
                     id SERIAL PRIMARY KEY,
@@ -4841,6 +4988,7 @@ if CONFIG["database_url"] and HAS_POSTGRES:
                 CREATE TABLE IF NOT EXISTS revoked_tokens (jti TEXT PRIMARY KEY, expires_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS webproxy_token_aliases (old_token TEXT PRIMARY KEY, current_token TEXT NOT NULL, uid TEXT NOT NULL, retired_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS tcp_proxies (uid TEXT PRIMARY KEY, provider TEXT NOT NULL, proxy_id TEXT NOT NULL, public_domain TEXT NOT NULL, public_port INTEGER NOT NULL, local_port INTEGER NOT NULL, max_conn_per_ip INTEGER DEFAULT 3, created_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS telegram_updates (update_id BIGINT PRIMARY KEY, received_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS login_logs (
                     id SERIAL PRIMARY KEY,
                     timestamp TEXT NOT NULL,
@@ -5042,6 +5190,8 @@ else:
             );
             CREATE TABLE IF NOT EXISTS hourly_traffic (hour TEXT PRIMARY KEY, bytes INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS session_events (id INTEGER PRIMARY KEY AUTOINCREMENT, conn_id TEXT NOT NULL, uid TEXT DEFAULT '', ip TEXT DEFAULT '', inbound TEXT DEFAULT '', transport TEXT DEFAULT '', started_at TEXT NOT NULL, ended_at TEXT DEFAULT '', bytes_up INTEGER DEFAULT 0, bytes_down INTEGER DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS idx_session_events_started_at ON session_events (started_at);
+            CREATE INDEX IF NOT EXISTS idx_session_events_ip ON session_events (ip);
             CREATE TABLE IF NOT EXISTS daily_traffic (day TEXT PRIMARY KEY, bytes INTEGER DEFAULT 0, uid TEXT DEFAULT '');
             CREATE TABLE IF NOT EXISTS custom_addresses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -5053,6 +5203,7 @@ else:
             CREATE TABLE IF NOT EXISTS revoked_tokens (jti TEXT PRIMARY KEY, expires_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS webproxy_token_aliases (old_token TEXT PRIMARY KEY, current_token TEXT NOT NULL, uid TEXT NOT NULL, retired_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS tcp_proxies (uid TEXT PRIMARY KEY, provider TEXT NOT NULL, proxy_id TEXT NOT NULL, public_domain TEXT NOT NULL, public_port INTEGER NOT NULL, local_port INTEGER NOT NULL, max_conn_per_ip INTEGER DEFAULT 3, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS telegram_updates (update_id INTEGER PRIMARY KEY, received_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS login_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp TEXT NOT NULL,
@@ -5237,18 +5388,8 @@ async def get_session_cookie_name() -> str:
     return "x-session-id" if stealth_mode else "SulgX_session"
 
 
-async def flush_traffic_buffer():
-    while True:
-        await asyncio.sleep(10)
-        try:
-            async with traffic_buffer_lock:
-                traffic_buffer["daily"].clear()
-        except Exception as e:
-            logger.error(f"flush_traffic_buffer error: {e}", exc_info=True)
-
 async def add_traffic_to_buffer(hour: str, day: str, size: int, uid: str = ""):
     async with traffic_buffer_lock:
-        traffic_buffer["daily"][(day, uid)] += size
         await db_execute(
             "INSERT INTO hourly_traffic (hour, bytes) VALUES (?,?) ON CONFLICT(hour) DO UPDATE SET bytes = bytes + ?",
             "INSERT INTO hourly_traffic (hour, bytes) VALUES ($1,$2) ON CONFLICT (hour) DO UPDATE SET bytes = hourly_traffic.bytes + $2",
@@ -5271,20 +5412,79 @@ async def account_traffic(uid: str, n: int, direction: str):
     local_now = datetime.now(UTC) + timedelta(hours=TIMEZONE_OFFSET)
     await add_traffic_to_buffer(local_now.strftime("%Y-%m-%d %H:00"), local_now.strftime("%Y-%m-%d"), n, uid)
 
+async def account_web(uid, up_bytes, down_bytes):
+    charged_uid = str(uid or "")
+    if not charged_uid or charged_uid == str(_TELEMT_ROOT_CHILD_UID):
+        _BARE_WEB_METER["up"] = int(_BARE_WEB_METER.get("up") or 0) + int(up_bytes or 0)
+        _BARE_WEB_METER["down"] = int(_BARE_WEB_METER.get("down") or 0) + int(down_bytes or 0)
+        _BARE_WEB_METER["requests"] = int(_BARE_WEB_METER.get("requests") or 0) + 1
+        return 0
+    charged_up = 0
+    charged_down = 0
+    if up_bytes:
+        charged_up = await consume_quota_partial(charged_uid, int(up_bytes))
+        if charged_up > 0:
+            stats["total_bytes"] += charged_up
+            stats["upload_bytes"] += charged_up
+            _web_now = datetime.now(UTC) + timedelta(hours=TIMEZONE_OFFSET)
+            await add_traffic_to_buffer(_web_now.strftime("%Y-%m-%d %H:00"), _web_now.strftime("%Y-%m-%d"), charged_up, charged_uid)
+    if down_bytes:
+        charged_down = await consume_quota_partial(charged_uid, int(down_bytes))
+        if charged_down > 0:
+            stats["total_bytes"] += charged_down
+            stats["download_bytes"] += charged_down
+            _web_now = datetime.now(UTC) + timedelta(hours=TIMEZONE_OFFSET)
+            await add_traffic_to_buffer(_web_now.strftime("%Y-%m-%d %H:00"), _web_now.strftime("%Y-%m-%d"), charged_down, charged_uid)
+    total_charged = charged_up + charged_down
+    if total_charged:
+        _WEB_TOKEN_CHARGED[charged_uid] = int(_WEB_TOKEN_CHARGED.get(charged_uid) or 0) + total_charged
+    return total_charged
+
+def _web_quota_remaining(uid):
+    charged_uid = str(uid or "")
+    if not charged_uid or charged_uid == str(_TELEMT_ROOT_CHILD_UID):
+        return None
+    link = LINKS.get(charged_uid)
+    if link is None:
+        return None
+    limit = int(link.get("limit_bytes") or 0)
+    if limit <= 0:
+        return None
+    return max(0, limit - int(link.get("used_bytes") or 0))
+
+def _reconcile_stats_total():
+    new_total = sum(int(l.get("used_bytes") or 0) for l in LINKS.values())
+    old_total = int(stats.get("total_bytes") or 0)
+    old_split = int(stats.get("upload_bytes") or 0) + int(stats.get("download_bytes") or 0)
+    if old_total > 0 and old_split > 0:
+        up = int(round(int(stats.get("upload_bytes") or 0) * new_total / old_total))
+        stats["upload_bytes"] = up
+        stats["download_bytes"] = new_total - up
+    elif new_total == 0:
+        stats["upload_bytes"] = 0
+        stats["download_bytes"] = 0
+    stats["total_bytes"] = new_total
+
+async def _delete_link_daily_history(uid):
+    await db_execute("DELETE FROM daily_traffic WHERE uid = ?", "DELETE FROM daily_traffic WHERE uid = $1", (str(uid),))
+
+async def _sync_usage_to_db_once():
+    try:
+        async with LINKS_LOCK:
+            snapshot = [(uid, link["used_bytes"]) for uid, link in LINKS.items()]
+        for uid, used in snapshot:
+            await db_execute(
+                "UPDATE links SET used_bytes = ? WHERE uid = ?",
+                "UPDATE links SET used_bytes = $1 WHERE uid = $2",
+                (used, uid)
+            )
+    except Exception as e:
+        logger.error(f"sync_usage_to_db error: {e}", exc_info=True)
+
 async def sync_usage_to_db():
     while True:
-        await asyncio.sleep(30)
-        try:
-            async with LINKS_LOCK:
-                snapshot = [(uid, link["used_bytes"]) for uid, link in LINKS.items()]
-            for uid, used in snapshot:
-                await db_execute(
-                    "UPDATE links SET used_bytes = ? WHERE uid = ?",
-                    "UPDATE links SET used_bytes = $1 WHERE uid = $2",
-                    (used, uid)
-                )
-        except Exception as e:
-            logger.error(f"sync_usage_to_db error: {e}", exc_info=True)
+        await asyncio.sleep(5)
+        await _sync_usage_to_db_once()
 
 async def load_subs():
     global SUBS
@@ -5301,6 +5501,7 @@ async def save_subs():
     try:
         async with aiofiles.open(SUBS_FILE, "w") as f:
             await f.write(json.dumps(SUBS, ensure_ascii=False, indent=2))
+        _chmod_secret_file(SUBS_FILE)
     except Exception as e:
         logger.error(f"Failed to save subs: {e}")
 
@@ -5540,7 +5741,7 @@ async def fetch_ip_flag(ip: str) -> str:
         code = ""
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.get(f"http://ip-api.com/json/{ip}")
+                resp = await client.get(f"https://ip-api.com/json/{ip}")
                 if resp.status_code == 200:
                     data = resp.json()
                     code = data.get("countryCode", "")
@@ -5606,7 +5807,7 @@ def _keepalive_targets(mode):
 
 async def _keepalive_ping_once(client, url):
     try:
-        resp = await client.get(url, follow_redirects=True)
+        resp = await client.get(url, follow_redirects=False)
         return 200 <= resp.status_code < 500
     except Exception as exc:
         logger.debug("Keep-alive ping failed for " + url + ": " + str(exc))
@@ -5624,6 +5825,7 @@ async def _keepalive_ping_with_retries(client, url):
 
 async def _keepalive_run_cycle(mode):
     targets = _keepalive_targets(mode)
+    targets = [u for u in targets if await _keepalive_target_allowed(u)]
     if mode == "advanced":
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
@@ -5712,6 +5914,273 @@ telegram_create_timestamps = {}
 TELEGRAM_CREATE_TIMEOUT = 600
 user_tg_langs = {}
 default_tg_lang = "en"
+TELEGRAM_WEBHOOK_HEALTH = {"ok": False, "url": "", "last_error": "", "last_checked": "", "pending_update_count": 0, "last_error_message": ""}
+_TG_WEBHOOK_SECRET_CACHE = {"value": None}
+_TG_DEDUPE_TABLE_READY = {"ready": False}
+TELEGRAM_CREATE_LABEL_MAX = 64
+
+async def _telegram_api_call(token, method, payload=None):
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post("https://api.telegram.org/bot" + str(token) + "/" + method, json=payload or {})
+            try:
+                data = resp.json()
+            except Exception:
+                return False, {}, "Telegram returned a non-JSON response (HTTP " + str(resp.status_code) + ")"
+            if isinstance(data, dict) and data.get("ok"):
+                return True, data.get("result") or {}, ""
+            desc = ""
+            if isinstance(data, dict):
+                desc = str(data.get("description") or "")
+            return False, {}, desc or ("Telegram API error (HTTP " + str(resp.status_code) + ")")
+    except Exception as exc:
+        return False, {}, str(exc)
+
+async def _tg_expected_webhook_secret(refresh=False):
+    if not refresh:
+        cached = _TG_WEBHOOK_SECRET_CACHE.get("value")
+        if cached:
+            return cached
+    row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_webhook_secret'", "SELECT value FROM settings WHERE key = 'tg_webhook_secret'")
+    if row and row["value"]:
+        _TG_WEBHOOK_SECRET_CACHE["value"] = row["value"]
+        return row["value"]
+    _TG_WEBHOOK_SECRET_CACHE["value"] = None
+    return ""
+
+async def _tg_dedupe_update_seen(update_id):
+    try:
+        update_id = int(update_id)
+    except (TypeError, ValueError):
+        return False
+    if not _TG_DEDUPE_TABLE_READY.get("ready"):
+        try:
+            await db_execute("CREATE TABLE IF NOT EXISTS telegram_updates (update_id INTEGER PRIMARY KEY, received_at TEXT NOT NULL)", "CREATE TABLE IF NOT EXISTS telegram_updates (update_id BIGINT PRIMARY KEY, received_at TEXT NOT NULL)")
+            _TG_DEDUPE_TABLE_READY["ready"] = True
+        except Exception:
+            pass
+    try:
+        await db_execute("INSERT INTO telegram_updates (update_id, received_at) VALUES (?, ?)", "INSERT INTO telegram_updates (update_id, received_at) VALUES ($1, $2)", (update_id, datetime.now(UTC).isoformat()))
+        return False
+    except Exception as exc:
+        try:
+            row = await db_fetchone("SELECT update_id FROM telegram_updates WHERE update_id = ?", "SELECT update_id FROM telegram_updates WHERE update_id = $1", (update_id,))
+        except Exception:
+            row = None
+        if row:
+            return True
+        logger.warning("telegram update dedupe insert failed for " + str(update_id) + ": " + str(exc))
+        return False
+
+async def _tg_chat_lang(chat_id):
+    lang = user_tg_langs.get(chat_id)
+    if lang in ("en", "fa"):
+        return lang
+    try:
+        row = await db_fetchone("SELECT value FROM settings WHERE key = ?", "SELECT value FROM settings WHERE key = $1", ("tg_lang_" + str(chat_id),))
+    except Exception:
+        row = None
+    if row and row["value"] in ("en", "fa"):
+        user_tg_langs[chat_id] = row["value"]
+        return row["value"]
+    return default_tg_lang
+
+async def _tg_set_chat_lang(chat_id, lang):
+    if lang not in ("en", "fa"):
+        return
+    user_tg_langs[chat_id] = lang
+    await db_execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", "INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2", ("tg_lang_" + str(chat_id), lang))
+
+async def _tg_wizard_save(chat_id):
+    step = TELEGRAM_USER_CREATE_STEPS.get(chat_id)
+    if step is None:
+        await db_execute("DELETE FROM settings WHERE key = ?", "DELETE FROM settings WHERE key = $1", ("tg_wizard_" + str(chat_id),))
+        return
+    try:
+        payload = json.dumps({"step": step.get("step", ""), "data": step.get("data") or {}})
+    except (TypeError, ValueError):
+        return
+    await db_execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", "INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2", ("tg_wizard_" + str(chat_id), payload))
+
+async def _tg_wizard_load(chat_id):
+    if chat_id in TELEGRAM_USER_CREATE_STEPS:
+        return True
+    row = await db_fetchone("SELECT value FROM settings WHERE key = ?", "SELECT value FROM settings WHERE key = $1", ("tg_wizard_" + str(chat_id),))
+    if not row or not row["value"]:
+        return False
+    try:
+        saved = json.loads(row["value"])
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(saved, dict) or saved.get("step") not in ("name", "limit", "protocol", "days") or not isinstance(saved.get("data"), dict):
+        return False
+    TELEGRAM_USER_CREATE_STEPS[chat_id] = {"step": saved["step"], "data": dict(saved["data"])}
+    telegram_create_timestamps[chat_id] = time.time()
+    return True
+
+async def _tg_wizard_clear(chat_id):
+    TELEGRAM_USER_CREATE_STEPS.pop(chat_id, None)
+    telegram_create_timestamps.pop(chat_id, None)
+    await db_execute("DELETE FROM settings WHERE key = ?", "DELETE FROM settings WHERE key = $1", ("tg_wizard_" + str(chat_id),))
+
+def _tg_format_expiry(expires_at):
+    if not expires_at:
+        return "∞"
+    try:
+        parsed = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+    except ValueError:
+        return str(expires_at)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    local = parsed + timedelta(hours=TIMEZONE_OFFSET)
+    return local.strftime("%Y-%m-%d %H:%M")
+
+def _tg_find_inbound(arg):
+    arg = str(arg or "").strip()
+    if not arg:
+        return None, []
+    exact = LINKS.get(arg)
+    if exact is not None:
+        return exact, [exact]
+    label_matches = [link for link in LINKS.values() if str(link.get("label") or "") == arg]
+    if len(label_matches) == 1:
+        return label_matches[0], label_matches
+    if label_matches:
+        return None, label_matches
+    prefix_matches = [link for link in LINKS.values() if str(link.get("uid") or "").startswith(arg) or str(link.get("label") or "").startswith(arg)]
+    return None, prefix_matches
+
+def _tg_inbound_page_keyboard(items, page, action_prefix, page_prefix):
+    per_page = 10
+    total = len(items)
+    pages = max(1, (total + per_page - 1) // per_page)
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 0
+    page = max(0, min(page, pages - 1))
+    keyboard = {"inline_keyboard": []}
+    for link in items[page * per_page:(page + 1) * per_page]:
+        active = "✅" if link.get("active") else "❌"
+        keyboard["inline_keyboard"].append([{"text": active + " " + str(link.get("label") or "") + " (" + str(link.get("uid") or "")[:8] + ")", "callback_data": action_prefix + str(link.get("uid") or "")}])
+    nav = []
+    if page > 0:
+        nav.append({"text": "⬅️ Prev", "callback_data": page_prefix + str(page - 1)})
+    if page < pages - 1:
+        nav.append({"text": "Next ➡️", "callback_data": page_prefix + str(page + 1)})
+    if nav:
+        keyboard["inline_keyboard"].append(nav)
+    return keyboard, page, pages, total
+
+async def _tg_send_traffic_message(chat_id, lang, link):
+    used = round(link["used_bytes"] / 1_073_741_824, 2)
+    limit = round(link["limit_bytes"] / 1_073_741_824, 2) if link["limit_bytes"] else "∞"
+    active = "✅" if link.get("active") else "❌"
+    expires = _tg_format_expiry(link.get("expires_at"))
+    if lang == "fa":
+        msg = "📡 " + str(link.get("label") or "") + "\nUUID: " + str(link.get("uid") or "") + "\nپروتکل: " + str(link.get("protocol") or "vless-ws") + "\nترافیک: " + str(used) + " GB / " + str(limit) + " GB\nانقضا: " + expires + "\nفعال: " + active
+    else:
+        msg = "📡 " + str(link.get("label") or "") + "\nUUID: " + str(link.get("uid") or "") + "\nProtocol: " + str(link.get("protocol") or "vless-ws") + "\nTraffic: " + str(used) + " GB / " + str(limit) + " GB\nExpires: " + expires + "\nActive: " + active
+    await send_telegram_message(chat_id, msg)
+
+async def _tg_send_delete_picker(chat_id, lang, page=0):
+    async with LINKS_LOCK:
+        items = sorted(list(LINKS.values()), key=lambda l: str(l.get("label") or ""))
+    if not items:
+        await send_telegram_message(chat_id, "No inbounds found." if lang == "en" else "هیچ اینباندی یافت نشد.")
+        return
+    keyboard, page, pages, total = _tg_inbound_page_keyboard(items, page, "del_", "delete_page_")
+    text = "Select an inbound to delete (page " + str(page + 1) + "/" + str(pages) + ", " + str(total) + " total):" if lang == "en" else "اینباند مورد نظر برای حذف را انتخاب کنید (صفحه " + str(page + 1) + " از " + str(pages) + "، مجموع " + str(total) + "):"
+    await send_telegram_message(chat_id, text, reply_markup=keyboard)
+
+async def _tg_send_revoke_picker(chat_id, lang, page=0):
+    async with LINKS_LOCK:
+        items = sorted(list(LINKS.values()), key=lambda l: str(l.get("label") or ""))
+    if not items:
+        await send_telegram_message(chat_id, "No inbounds found." if lang == "en" else "هیچ اینباندی یافت نشد.")
+        return
+    keyboard, page, pages, total = _tg_inbound_page_keyboard(items, page, "revoke_", "revoke_page_")
+    text = "Select an inbound to revoke (page " + str(page + 1) + "/" + str(pages) + ", " + str(total) + " total):" if lang == "en" else "اینباند مورد نظر برای غیرفعال‌سازی را انتخاب کنید (صفحه " + str(page + 1) + " از " + str(pages) + "، مجموع " + str(total) + "):"
+    await send_telegram_message(chat_id, text, reply_markup=keyboard)
+
+async def _tg_send_traffic_picker(chat_id, lang, page=0):
+    async with LINKS_LOCK:
+        items = sorted(list(LINKS.values()), key=lambda l: str(l.get("label") or ""))
+    if not items:
+        await send_telegram_message(chat_id, "No inbounds found." if lang == "en" else "هیچ اینباندی یافت نشد.")
+        return
+    keyboard, page, pages, total = _tg_inbound_page_keyboard(items, page, "traffic_", "traffic_page_")
+    text = "Select an inbound to show its traffic (page " + str(page + 1) + "/" + str(pages) + ", " + str(total) + " total):" if lang == "en" else "اینباند مورد نظر برای نمایش ترافیک را انتخاب کنید (صفحه " + str(page + 1) + " از " + str(pages) + "، مجموع " + str(total) + "):"
+    await send_telegram_message(chat_id, text, reply_markup=keyboard)
+
+async def _tg_revoke_inbound(chat_id, lang, link):
+    uid = str(link.get("uid") or "")
+    previous = dict(link)
+    async with LINKS_LOCK:
+        link["active"] = 0
+    await db_execute("UPDATE links SET active = 0 WHERE uid = ?", "UPDATE links SET active = 0 WHERE uid = $1", (uid,))
+    try:
+        await _telemt_sync_link(link, previous=previous)
+    except Exception as exc:
+        logger.error("telegram revoke telemt sync failed for " + uid + ": " + str(exc))
+    try:
+        await _tcp_proxy_release(uid, "inbound revoked via bot")
+    except Exception as exc:
+        logger.error("telegram revoke TCP proxy release failed for " + uid + ": " + str(exc))
+    try:
+        await close_connections_for_link(uid)
+    except Exception as exc:
+        logger.error("telegram revoke connection close failed for " + uid + ": " + str(exc))
+    await send_telegram_message(chat_id, "⛔ Revoked: " + str(link.get("label") or "") if lang == "en" else "⛔ غیرفعال شد: " + str(link.get("label") or ""))
+
+async def _tg_delete_inbound(chat_id, lang, uid):
+    if is_default_inbound(uid):
+        await send_telegram_message(chat_id, "The default inbound (This Server is Free) cannot be deleted." if lang == "en" else "اینباند پیش‌فرض (This Server is Free) قابل حذف نیست.")
+        return
+    async with LINKS_LOCK:
+        gone = LINKS.pop(uid, None)
+    if not gone:
+        await send_telegram_message(chat_id, "Inbound not found." if lang == "en" else "اینباند یافت نشد.")
+        return
+    await db_execute("DELETE FROM links WHERE uid = ?", "DELETE FROM links WHERE uid = $1", (uid,))
+    if (gone.get("protocol") or "") == "webproxy":
+        _deleted_token = str(gone.get("webproxy_token") or "").strip().lower()
+        if _deleted_token:
+            try:
+                await _web_alias_drop_for_token(_deleted_token)
+            except Exception:
+                pass
+        try:
+            await _release_web_bridge_port_if_unused(int(gone.get("port") or 443))
+        except (TypeError, ValueError):
+            pass
+    try:
+        await _telemt_sync_root_vhost()
+    except Exception as exc:
+        logger.error("telegram delete WEB vhost sync failed for " + uid + ": " + str(exc))
+    try:
+        await _telemt_remove_mtproto(uid)
+    except Exception as exc:
+        logger.error("telegram delete MTProto removal failed for " + uid + ": " + str(exc))
+    try:
+        await _tcp_proxy_release(uid, "inbound deleted")
+    except Exception as exc:
+        logger.error("telegram delete TCP proxy release failed for " + uid + ": " + str(exc))
+    try:
+        await close_connections_for_link(uid)
+    except Exception as exc:
+        logger.error("telegram delete connection close failed for " + uid + ": " + str(exc))
+    await send_telegram_message(chat_id, "✅ Deleted: " + str(gone.get("label") or "") if lang == "en" else "✅ حذف شد: " + str(gone.get("label") or ""))
+
+def _telegram_webhook_guard(handler):
+    @functools.wraps(handler)
+    async def _wrapped(request: Request):
+        try:
+            return await handler(request)
+        except Exception:
+            logger.error("telegram webhook dispatch failed", exc_info=True)
+            return {"ok": True}
+    return _wrapped
 
 async def cleanup_telegram_create_steps():
     while True:
@@ -5721,10 +6190,20 @@ async def cleanup_telegram_create_steps():
         for chat_id in stale:
             TELEGRAM_USER_CREATE_STEPS.pop(chat_id, None)
             telegram_create_timestamps.pop(chat_id, None)
+            try:
+                await db_execute("DELETE FROM settings WHERE key = ?", "DELETE FROM settings WHERE key = $1", ("tg_wizard_" + str(chat_id),))
+            except Exception:
+                pass
+        try:
+            cutoff = (datetime.now(UTC) - timedelta(days=7)).isoformat()
+            await db_execute("DELETE FROM telegram_updates WHERE received_at < ?", "DELETE FROM telegram_updates WHERE received_at < $1", (cutoff,))
+        except Exception:
+            pass
 
 async def get_or_create_tg_webhook_secret() -> str:
     secret_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_webhook_secret'", "SELECT value FROM settings WHERE key = 'tg_webhook_secret'")
     if secret_row and secret_row["value"]:
+        _TG_WEBHOOK_SECRET_CACHE["value"] = secret_row["value"]
         return secret_row["value"]
     secret = secrets.token_urlsafe(32)
     await db_execute(
@@ -5732,84 +6211,131 @@ async def get_or_create_tg_webhook_secret() -> str:
         "INSERT INTO settings (key, value) VALUES ('tg_webhook_secret', $1) ON CONFLICT (key) DO UPDATE SET value = $1",
         (secret,),
     )
+    _TG_WEBHOOK_SECRET_CACHE["value"] = secret
     return secret
-async def set_telegram_webhook():
+async def set_telegram_webhook(token=None):
     try:
-        token_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_bot_token'", "SELECT value FROM settings WHERE key = 'tg_bot_token'")
-        if not token_row or not token_row["value"]:
-            return
-        token = token_row["value"]
+        if token:
+            token = str(token).strip()
+            if not token:
+                TELEGRAM_WEBHOOK_HEALTH["ok"] = False
+                TELEGRAM_WEBHOOK_HEALTH["last_error"] = "no bot token configured"
+                return False
+        else:
+            token_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_bot_token'", "SELECT value FROM settings WHERE key = 'tg_bot_token'")
+            if not token_row or not token_row["value"]:
+                TELEGRAM_WEBHOOK_HEALTH["ok"] = False
+                TELEGRAM_WEBHOOK_HEALTH["last_error"] = "no bot token configured"
+                return False
+            token = token_row["value"]
         domain = get_domain()
+        if not domain or domain in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+            TELEGRAM_WEBHOOK_HEALTH["ok"] = False
+            TELEGRAM_WEBHOOK_HEALTH["url"] = ""
+            TELEGRAM_WEBHOOK_HEALTH["last_error"] = "domain is localhost; set the DOMAIN environment variable or open the panel through its public URL, then re-register the webhook"
+            TELEGRAM_WEBHOOK_HEALTH["last_checked"] = datetime.now(UTC).isoformat()
+            logger.warning("Telegram webhook not registered: domain is localhost; set DOMAIN or open the panel through its public URL")
+            return False
         webhook_url = f"https://{domain}/api/tg-webhook"
         secret = await get_or_create_tg_webhook_secret()
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(f"https://api.telegram.org/bot{token}/setWebhook", json={"url": webhook_url, "secret_token": secret})
-            data = resp.json()
-            if data.get("ok"):
-                logger.info(f"Telegram webhook set to {webhook_url}")
-            else:
-                logger.warning(f"Failed to set webhook: {data.get('description')}")
+        last_error = ""
+        for attempt, delay in ((0, 0.0), (1, 2.0), (2, 5.0)):
+            if attempt:
+                await asyncio.sleep(delay)
+            ok, _result, error = await _telegram_api_call(token, "setWebhook", {"url": webhook_url, "secret_token": secret})
+            if not ok:
+                last_error = error or "setWebhook failed"
+                logger.warning("Failed to set Telegram webhook (attempt " + str(attempt + 1) + "/3): " + last_error)
+                continue
+            info_ok, info, info_error = await _telegram_api_call(token, "getWebhookInfo", {})
+            if not info_ok:
+                last_error = info_error or "getWebhookInfo failed"
+                logger.warning("Telegram webhook set but getWebhookInfo failed (attempt " + str(attempt + 1) + "/3): " + last_error)
+                continue
+            if str(info.get("url") or "") != webhook_url:
+                last_error = "getWebhookInfo reports url " + str(info.get("url") or "") + ", expected " + webhook_url
+                logger.warning("Telegram webhook verification mismatch (attempt " + str(attempt + 1) + "/3): " + last_error)
+                continue
+            TELEGRAM_WEBHOOK_HEALTH["ok"] = True
+            TELEGRAM_WEBHOOK_HEALTH["url"] = webhook_url
+            TELEGRAM_WEBHOOK_HEALTH["last_error"] = ""
+            TELEGRAM_WEBHOOK_HEALTH["last_checked"] = datetime.now(UTC).isoformat()
+            TELEGRAM_WEBHOOK_HEALTH["pending_update_count"] = int(info.get("pending_update_count") or 0)
+            TELEGRAM_WEBHOOK_HEALTH["last_error_message"] = str(info.get("last_error_message") or "")
+            logger.info(f"Telegram webhook set to {webhook_url}")
+            return True
+        TELEGRAM_WEBHOOK_HEALTH["ok"] = False
+        TELEGRAM_WEBHOOK_HEALTH["url"] = webhook_url
+        TELEGRAM_WEBHOOK_HEALTH["last_error"] = last_error
+        TELEGRAM_WEBHOOK_HEALTH["last_checked"] = datetime.now(UTC).isoformat()
+        logger.error("Telegram webhook registration failed: " + last_error)
+        return False
     except Exception as e:
+        TELEGRAM_WEBHOOK_HEALTH["ok"] = False
+        TELEGRAM_WEBHOOK_HEALTH["last_error"] = str(e)
+        TELEGRAM_WEBHOOK_HEALTH["last_checked"] = datetime.now(UTC).isoformat()
         logger.error(f"Error setting Telegram webhook: {e}")
+        return False
 
 async def send_telegram_message(chat_id, text, reply_markup=None):
     token_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_bot_token'", "SELECT value FROM settings WHERE key = 'tg_bot_token'")
     if not token_row or not token_row["value"]:
-        return
+        return False
     token = token_row["value"]
-    payload = {"chat_id": chat_id, "text": text}
+    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        await client.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload)
+    ok, _result, error = await _telegram_api_call(token, "sendMessage", payload)
+    if not ok:
+        logger.warning("Telegram sendMessage failed for chat " + str(chat_id) + ": " + error)
+    return ok
 
-async def answer_callback(callback_id):
+async def answer_callback(callback_id, text=None):
     token_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_bot_token'", "SELECT value FROM settings WHERE key = 'tg_bot_token'")
     if not token_row or not token_row["value"]:
-        return
+        return False
     token = token_row["value"]
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        await client.post(f"https://api.telegram.org/bot{token}/answerCallbackQuery", json={"callback_query_id": callback_id})
+    payload = {"callback_query_id": callback_id}
+    if text:
+        payload["text"] = text
+    ok, _result, error = await _telegram_api_call(token, "answerCallbackQuery", payload)
+    if not ok:
+        logger.warning("Telegram answerCallbackQuery failed: " + error)
+    return ok
 
 async def handle_telegram_stats(chat_id):
-    lang = user_tg_langs.get(chat_id, default_tg_lang)
+    lang = await _tg_chat_lang(chat_id)
     msg = get_stats_message(lang)
     await send_telegram_message(chat_id, msg)
 
-async def handle_telegram_users(chat_id):
+async def handle_telegram_users(chat_id, page=0):
     async with LINKS_LOCK:
-        items = list(LINKS.values())
-    lang = user_tg_langs.get(chat_id, default_tg_lang)
+        items = sorted(list(LINKS.values()), key=lambda l: str(l.get("label") or ""))
+    lang = await _tg_chat_lang(chat_id)
     if not items:
         msg = "No inbounds found." if lang == "en" else "هیچ اینباندی یافت نشد."
         await send_telegram_message(chat_id, msg)
         return
-    keyboard = {"inline_keyboard": []}
-    for link in items[:20]:
-        label = link["label"]
-        uid = link["uid"][:8]
-
-        active = "✅" if link["active"] else "❌"
-        btn_text = f"{active} {label} ({uid})"
-        keyboard["inline_keyboard"].append([{"text": btn_text, "callback_data": f"userinfo_{link['uid']}"}])
-    msg = "📋 Inbounds:" if lang == "en" else "📋 اینباندها:"
+    keyboard, page, pages, total = _tg_inbound_page_keyboard(items, page, "userinfo_", "users_page_")
+    msg = "📋 Inbounds (page " + str(page + 1) + "/" + str(pages) + ", " + str(total) + " total):" if lang == "en" else "📋 اینباندها (صفحه " + str(page + 1) + " از " + str(pages) + "، مجموع " + str(total) + "):"
     await send_telegram_message(chat_id, msg, reply_markup=keyboard)
 
 async def handle_telegram_user_info(chat_id, uid):
     async with LINKS_LOCK:
         link = LINKS.get(uid)
-    lang = user_tg_langs.get(chat_id, default_tg_lang)
+    lang = await _tg_chat_lang(chat_id)
     if not link:
         msg = "Inbound not found." if lang == "en" else "اینباند یافت نشد."
         await send_telegram_message(chat_id, msg)
         return
     used = round(link["used_bytes"] / 1_073_741_824, 2)
     limit = round(link["limit_bytes"] / 1_073_741_824, 2) if link["limit_bytes"] else "∞"
-    expires = link.get("expires_at") or "∞"
+    expires = _tg_format_expiry(link.get("expires_at"))
+    active = "✅" if link.get("active") else "❌"
     if lang == "fa":
-        msg = f"📡 {link['label']}\nUUID: {uid}\nپروتکل: {link.get('protocol', 'vless-ws')}\nخروجی: {link.get('outbound_mode', 'auto')}\nترافیک: {used} GB / {limit} GB\nانقضا: {expires}\nفعال: {bool(link['active'])}"
+        msg = f"📡 {link['label']}\nUUID: {uid}\nپروتکل: {link.get('protocol', 'vless-ws')}\nخروجی: {link.get('outbound_mode', 'auto')}\nترافیک: {used} GB / {limit} GB\nانقضا: {expires}\nفعال: {active}"
     else:
-        msg = f"📡 {link['label']}\nUUID: {uid}\nProtocol: {link.get('protocol', 'vless-ws')}\nOutbound: {link.get('outbound_mode', 'auto')}\nTraffic: {used} GB / {limit} GB\nExpires: {expires}\nActive: {bool(link['active'])}"
+        msg = f"📡 {link['label']}\nUUID: {uid}\nProtocol: {link.get('protocol', 'vless-ws')}\nOutbound: {link.get('outbound_mode', 'auto')}\nTraffic: {used} GB / {limit} GB\nExpires: {expires}\nActive: {active}"
     await send_telegram_message(chat_id, msg)
 
 def get_stats_message(lang: str) -> str:
@@ -5841,6 +6367,7 @@ def get_help_message(lang: str) -> str:
             "/create - ساخت اینباند جدید\n"
             "/revoke - غیرفعال کردن اینباند\n"
             "/traffic - مشاهده ترافیک یک اینباند\n"
+            "/cancel - لغو ساخت اینباند\n"
             "/help - راهنما\n\n"
             "دکمه‌های inline:\n"
             "- Stats: آمار لحظه‌ای\n"
@@ -5857,6 +6384,7 @@ def get_help_message(lang: str) -> str:
         "/create - Create a new inbound\n"
         "/revoke - Revoke an inbound\n"
         "/traffic - Show traffic of an inbound\n"
+        "/cancel - Cancel creation\n"
         "/help - This help message\n\n"
         "Inline buttons:\n"
         "- Stats: instant stats\n"
@@ -5878,6 +6406,8 @@ async def send_main_menu(chat_id: int, lang: str):
             [{"text": ("📊 Stats" if lang == "en" else "📊 آمار"), "callback_data": "stats"}],
             [{"text": ("📋 Inbounds" if lang == "en" else "📋 اینباندها"), "callback_data": "users"}],
             [{"text": ("➕ Create" if lang == "en" else "➕ ایجاد"), "callback_data": "create_inbound"}],
+            [{"text": ("⛔ Revoke" if lang == "en" else "⛔ غیرفعال‌سازی"), "callback_data": "revoke_pick"},
+             {"text": ("📈 Traffic" if lang == "en" else "📈 ترافیک"), "callback_data": "traffic_pick"}],
             [{"text": ("❌ Delete" if lang == "en" else "❌ حذف"), "callback_data": "delete_user"}],
             [{"text": ("🌐 Change Language" if lang == "en" else "🌐 تغییر زبان"), "callback_data": "change_lang"}],
             [{"text": ("ℹ️ Help" if lang == "en" else "ℹ️ راهنما"), "callback_data": "help"}]
@@ -5911,11 +6441,16 @@ def _write_initial_credentials_file(db_path, admin_password):
 async def _ensure_first_boot_secret_key():
     env_secret = os.environ.get("SECRET_KEY", "").strip()
     if env_secret:
-        CONFIG["secret_key"] = env_secret
         stored = await db_fetchone(
             "SELECT value FROM settings WHERE key = 'jwt_secret_key'",
             "SELECT value FROM settings WHERE key = 'jwt_secret_key'"
         )
+        if stored and stored["value"] and stored["value"] != env_secret and await _proxy_encrypted_data_exists():
+            logger.error("SECRET_KEY in the environment differs from the stored JWT secret and encrypted proxy data exists: refusing to overwrite the stored secret so stored proxy passwords keep decrypting. Keep SECRET_KEY unchanged after first boot.")
+            print("SulgX startup: ERROR - SECRET_KEY differs from the stored secret and encrypted proxy data exists, keeping the stored secret", flush=True)
+            CONFIG["secret_key"] = stored["value"]
+            return False
+        CONFIG["secret_key"] = env_secret
         if not stored or stored["value"] != env_secret:
             await db_execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('jwt_secret_key', ?)",
@@ -5948,6 +6483,10 @@ async def _ensure_admin_password_hash():
     )
     if hash_row:
         ADMIN_PASSWORD_HASH = hash_row["value"]
+        try:
+            bcrypt.checkpw(b"__sulgx_hash_probe__", str(ADMIN_PASSWORD_HASH or "").encode())
+        except (ValueError, TypeError):
+            logger.error("Stored admin password hash is empty or corrupt: logins will fail until the admin password is reset in the database")
         return None
     env_password = os.environ.get("ADMIN_PASSWORD", "")
     if env_password:
@@ -5977,6 +6516,7 @@ async def lifespan(app: FastAPI):
     global TIMEZONE_OFFSET, KEEP_ALIVE_ENABLED, KEEP_ALIVE_INTERVAL, KEEP_ALIVE_MODE, DEFAULT_PATH, DOH_ENABLED
     global STEALTH_MODE, LANDING_REDIRECT, CAMOUFLAGE_URL, SUB_FILENAME, default_tg_lang
     global DB_FRESH_AT_BOOT, DB_PATH_AT_BOOT
+    _validate_proxy_encryption_key()
     if DB_BACKEND == "postgresql":
         await init_pg()
         DB_FRESH_AT_BOOT = False
@@ -5992,6 +6532,12 @@ async def lifespan(app: FastAPI):
             logger.warning("SulgX startup: database file NOT FOUND at " + CONFIG["db_path"] + " - a fresh database will be created, all previous sessions are invalid and the admin password resets to default. Attach a persistent volume to DB_PATH to survive restarts.")
             print("SulgX startup: database file NOT FOUND at " + CONFIG["db_path"] + " - a fresh database will be created, all previous sessions are invalid and the admin password resets to default. Attach a persistent volume to DB_PATH to survive restarts.", flush=True)
         await init_db()
+    await _close_open_session_events()
+    asyncio.create_task(_prune_session_events())
+    _secret_was_generated = await _ensure_first_boot_secret_key()
+    if _secret_was_generated:
+        logger.warning("SulgX startup: a new JWT secret key was generated and stored in the database. If the database is not on a persistent volume, every restart invalidates all sessions.")
+        print("SulgX startup: a new JWT secret key was generated and stored in the database. If the database is not on a persistent volume, every restart invalidates all sessions.", flush=True)
     await _migrate_daily_traffic()
     await load_initial_data()
     await refresh_stable_settings()
@@ -6001,11 +6547,20 @@ async def lifespan(app: FastAPI):
         if (_boot_link.get("protocol") or "") in ("socks5", "mtproto", "http-proxy") and _boot_link.get("active") and _boot_link.get("tcp_public_domain"):
             await _probe_raw_port_public(_boot_link, get_domain())
 
-    _secret_was_generated = await _ensure_first_boot_secret_key()
-    if _secret_was_generated:
-        logger.warning("SulgX startup: a new JWT secret key was generated and stored in the database. If the database is not on a persistent volume, every restart invalidates all sessions.")
-        print("SulgX startup: a new JWT secret key was generated and stored in the database. If the database is not on a persistent volume, every restart invalidates all sessions.", flush=True)
     await _ensure_web_base_secret()
+    await _ensure_telemt_root_child_token()
+    if DB_BACKEND != "postgresql":
+        _chmod_secret_file(CONFIG["db_path"])
+    _chmod_secret_file(SUBS_FILE)
+    _cred_file = os.path.join(os.path.dirname(CONFIG["db_path"]) or ".", "initial-credentials.txt")
+    if os.path.exists(_cred_file):
+        logger.warning("initial-credentials.txt still exists at " + _cred_file + ": it holds the first-boot admin password in plaintext and is deleted automatically the first time the admin password is changed")
+    if LANDING_REDIRECT and not _public_https_url_shape_ok(LANDING_REDIRECT):
+        logger.warning("Stored landing_redirect is not a public https URL, ignoring it")
+        LANDING_REDIRECT = ""
+    if CAMOUFLAGE_URL and not _public_https_url_shape_ok(CAMOUFLAGE_URL):
+        logger.warning("Stored camouflage_url is not a public https URL, ignoring it")
+        CAMOUFLAGE_URL = ""
     if tgproxy is not None:
         _secret_env = ""
         try:
@@ -6079,31 +6634,35 @@ async def lifespan(app: FastAPI):
                 return None
             return link
 
-        async def _tg_count(uid, n):
+        async def _tg_count(uid, n, direction=None):
             link = LINKS.get(uid)
             if link is not None and link.get("tcp_public_domain"):
                 expires = parse_expires_at(link.get("expires_at"))
                 if expires and expires < datetime.now(UTC):
                     asyncio.create_task(_tcp_proxy_release(uid, "inbound expired"))
-                    return False
+                    return 0
                 if int(link.get("limit_bytes") or 0) > 0 and int(link.get("used_bytes") or 0) >= int(link.get("limit_bytes") or 0):
                     asyncio.create_task(_tcp_proxy_release(uid, "traffic limit reached"))
-                    return False
+                    return 0
             if n == 0:
                 link = LINKS.get(uid)
                 if not link or not link.get("active"):
-                    return False
+                    return 0
                 if link.get("limit_bytes", 0) > 0 and link.get("used_bytes", 0) >= link["limit_bytes"]:
-                    return False
-                return True
+                    return 0
+                return 1
             counted = await consume_quota_partial(uid, n)
             if counted > 0:
                 stats["total_bytes"] += counted
+                if direction == "up":
+                    stats["upload_bytes"] += counted
+                elif direction == "down":
+                    stats["download_bytes"] += counted
                 local_now = datetime.now(UTC) + timedelta(hours=TIMEZONE_OFFSET)
                 hour = local_now.strftime("%Y-%m-%d %H:00")
                 day = local_now.strftime("%Y-%m-%d")
                 await add_traffic_to_buffer(hour, day, counted, uid)
-            return counted == n
+            return counted
 
         async def _tg_quota_ok():
             return not await monthly_quota_exceeded()
@@ -6298,7 +6857,6 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_keepalive_advanced_loop())
     asyncio.create_task(cleanup_idle_connections())
     asyncio.create_task(telegram_reporter())
-    asyncio.create_task(flush_traffic_buffer())
     asyncio.create_task(sync_usage_to_db())
     asyncio.create_task(auto_disable_expired_links())
     asyncio.create_task(cleanup_link_cache())
@@ -6317,6 +6875,10 @@ async def lifespan(app: FastAPI):
                     await _stop_result
         except Exception:
             pass
+    try:
+        await _sync_usage_to_db_once()
+    except Exception:
+        pass
     if DB_BACKEND == "sqlite" and db_conn:
         await db_conn.close()
 
@@ -6384,6 +6946,7 @@ async def font_file(name: str):
 
 @app.post("/api/tg-webhook")
 @limiter.limit("60/minute")
+@_telegram_webhook_guard
 async def telegram_webhook(request: Request):
     try:
         update = await request.json()
@@ -6391,11 +6954,18 @@ async def telegram_webhook(request: Request):
         return {"ok": False}
     if not isinstance(update, dict):
         return {"ok": False}
-    secret_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_webhook_secret'", "SELECT value FROM settings WHERE key = 'tg_webhook_secret'")
-    expected_secret = secret_row["value"] if secret_row and secret_row["value"] else await get_or_create_tg_webhook_secret()
     provided_secret = request.headers.get("x-telegram-bot-api-secret-token", "")
-    if not expected_secret or not secrets.compare_digest(provided_secret, expected_secret):
-        return JSONResponse({"ok": False}, status_code=403)
+    cached_secret = _TG_WEBHOOK_SECRET_CACHE.get("value")
+    if cached_secret and provided_secret and secrets.compare_digest(provided_secret, cached_secret):
+        pass
+    else:
+        expected_secret = await _tg_expected_webhook_secret(refresh=True)
+        if not expected_secret or not provided_secret or not secrets.compare_digest(provided_secret, expected_secret):
+            return JSONResponse({"ok": False}, status_code=403)
+    update_id = update.get("update_id")
+    if update_id is not None and await _tg_dedupe_update_seen(update_id):
+        return {"ok": True}
+
 
     if "message" in update:
         msg = update["message"]
@@ -6403,107 +6973,145 @@ async def telegram_webhook(request: Request):
         text = msg.get("text", "")
         if not chat_id:
             return {"ok": False}
-
+        if msg.get("chat", {}).get("type") and msg.get("chat", {}).get("type") != "private":
+            return {"ok": True}
         admin_chat_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_chat_id'",
                                            "SELECT value FROM settings WHERE key = 'tg_chat_id'")
         if not admin_chat_row or str(chat_id) != admin_chat_row["value"]:
-            await send_telegram_message(chat_id, "⛔ No access.")
             return {"ok": True}
+        lang = await _tg_chat_lang(chat_id)
+        cancel_kb = {"inline_keyboard": [[{"text": "✖ Cancel" if lang == "en" else "✖ لغو", "callback_data": "wizard_cancel"}]]}
+        parts = str(text or "").split()
+        command = ""
+        arg = ""
+        if parts:
+            command = parts[0].split("@")[0]
+            arg = str(text or "")[len(parts[0]):].strip()
 
-        lang = user_tg_langs.get(chat_id, default_tg_lang)
+        if command == "/cancel":
+            await _tg_wizard_clear(chat_id)
+            await send_telegram_message(chat_id, "Creation cancelled." if lang == "en" else "ساخت لغو شد.")
+            return {"ok": True}
+        if command.startswith("/") and command != "/create" and chat_id in TELEGRAM_USER_CREATE_STEPS:
+            await _tg_wizard_clear(chat_id)
+            await send_telegram_message(chat_id, "Creation cancelled." if lang == "en" else "ساخت لغو شد.")
 
-        if text.startswith("/start"):
-            lang = user_tg_langs.get(chat_id, default_tg_lang)
+        if command == "/start":
             await send_telegram_message(chat_id, get_welcome_message(lang))
             await send_main_menu(chat_id, lang)
             return {"ok": True}
 
-        elif text.startswith("/stats"):
+        elif command == "/stats":
             msg_text = get_stats_message(lang)
             await send_telegram_message(chat_id, msg_text)
 
-        elif text.startswith("/users"):
+        elif command == "/users":
             await handle_telegram_users(chat_id)
 
-        elif text.startswith("/create"):
+        elif command == "/create":
             TELEGRAM_USER_CREATE_STEPS[chat_id] = {"step": "name", "data": {}}
             telegram_create_timestamps[chat_id] = time.time()
+            await _tg_wizard_save(chat_id)
             prompt = "Enter inbound name:" if lang == "en" else "نام اینباند را وارد کنید:"
-            await send_telegram_message(chat_id, prompt)
+            await send_telegram_message(chat_id, prompt, reply_markup=cancel_kb)
 
-        elif text.startswith("/revoke"):
-            _arg = text[len("/revoke"):].strip()
-            _found = None
-            async with LINKS_LOCK:
-                for _l in LINKS.values():
-                    if _l["uid"].startswith(_arg) or _l["label"] == _arg:
-                        _found = _l
-                        break
-            if not _found or not _arg:
-                await send_telegram_message(chat_id, "Usage: /revoke <uid-prefix or label>" if lang == "en" else "روش استفاده: /revoke <بخشی از UUID یا نام>")
+        elif command == "/revoke":
+            if not arg:
+                await send_telegram_message(chat_id, "Usage: /revoke <full UID or exact label>" if lang == "en" else "روش استفاده: /revoke <UUID کامل یا نام دقیق>")
             else:
                 async with LINKS_LOCK:
-                    _found["active"] = 0
-                await db_execute("UPDATE links SET active = 0 WHERE uid = ?", "UPDATE links SET active = 0 WHERE uid = $1", (_found["uid"],))
-                await send_telegram_message(chat_id, f"⛔ Revoked: {_found['label']}" if lang == "en" else f"⛔ غیرفعال شد: {_found['label']}")
-        elif text.startswith("/traffic"):
-            _arg = text[len("/traffic"):].strip()
-            _found = None
-            async with LINKS_LOCK:
-                for _l in LINKS.values():
-                    if _l["uid"].startswith(_arg) or _l["label"] == _arg:
-                        _found = _l
-                        break
-            if not _found or not _arg:
-                await send_telegram_message(chat_id, "Usage: /traffic <uid-prefix or label>" if lang == "en" else "روش استفاده: /traffic <بخشی از UUID یا نام>")
+                    _found, _matches = _tg_find_inbound(arg)
+                if _found is not None:
+                    _kb = {"inline_keyboard": [[{"text": "✅ Yes, revoke" if lang == "en" else "✅ بله، غیرفعال شود", "callback_data": "revokeconfirm_" + str(_found["uid"])}, {"text": "Cancel" if lang == "en" else "لغو", "callback_data": "revokecancel"}]]}
+                    await send_telegram_message(chat_id, "Revoke " + str(_found["label"]) + " (" + str(_found["uid"])[:8] + ")?" if lang == "en" else "«" + str(_found["label"]) + "» غیرفعال شود؟", reply_markup=_kb)
+                elif _matches:
+                    _lines = "\n".join(str(_m.get("label") or "") + " (" + str(_m.get("uid") or "") + ")" for _m in _matches[:10])
+                    await send_telegram_message(chat_id, "Multiple inbounds match. Send /revoke with the full UID:\n" + _lines if lang == "en" else "چند اینباند مطابقت دارد. /revoke را با UUID کامل بفرستید:\n" + _lines)
+                else:
+                    await send_telegram_message(chat_id, "Inbound not found." if lang == "en" else "اینباند یافت نشد.")
+        elif command == "/traffic":
+            if not arg:
+                await send_telegram_message(chat_id, "Usage: /traffic <full UID or exact label>" if lang == "en" else "روش استفاده: /traffic <UUID کامل یا نام دقیق>")
             else:
-                _used = round(_found["used_bytes"] / 1_073_741_824, 2)
-                _limit = round(_found["limit_bytes"] / 1_073_741_824, 2) if _found["limit_bytes"] else "∞"
-                _msg = f"📡 {_found['label']}\nUUID: {_found['uid']}\nProtocol: {_found.get('protocol', 'vless-ws')}\nTraffic: {_used} GB / {_limit} GB\nExpires: {_found.get('expires_at') or '∞'}\nActive: {bool(_found['active'])}"
-                await send_telegram_message(chat_id, _msg)
-        elif text.startswith("/help"):
+                async with LINKS_LOCK:
+                    _found, _matches = _tg_find_inbound(arg)
+                if _found is not None:
+                    await _tg_send_traffic_message(chat_id, lang, _found)
+                elif _matches:
+                    _lines = "\n".join(str(_m.get("label") or "") + " (" + str(_m.get("uid") or "") + ")" for _m in _matches[:10])
+                    await send_telegram_message(chat_id, "Multiple inbounds match. Send /traffic with the full UID:\n" + _lines if lang == "en" else "چند اینباند مطابقت دارد. /traffic را با UUID کامل بفرستید:\n" + _lines)
+                else:
+                    await send_telegram_message(chat_id, "Inbound not found." if lang == "en" else "اینباند یافت نشد.")
+        elif command == "/help":
             await send_telegram_message(chat_id, get_help_message(lang))
 
+        elif command.startswith("/"):
+            await send_telegram_message(chat_id, "Unknown command. Try /help" if lang == "en" else "دستور ناشناخته. /help را امتحان کنید.")
+
         else:
+            if chat_id not in TELEGRAM_USER_CREATE_STEPS:
+                await _tg_wizard_load(chat_id)
             if chat_id in TELEGRAM_USER_CREATE_STEPS:
                 step = TELEGRAM_USER_CREATE_STEPS[chat_id]
                 if step["step"] == "name":
-                    step["data"]["label"] = text
+                    label = str(text or "").strip()
+                    if not label:
+                        await send_telegram_message(chat_id, "Name cannot be empty. Enter inbound name:" if lang == "en" else "نام نمی‌تواند خالی باشد. نام اینباند را وارد کنید:", reply_markup=cancel_kb)
+                        return {"ok": True}
+                    if len(label) > TELEGRAM_CREATE_LABEL_MAX:
+                        await send_telegram_message(chat_id, "Name is too long (max 64 characters). Enter a shorter name:" if lang == "en" else "نام خیلی طولانی است (حداکثر ۶۴ نویسه). نام کوتاه‌تری وارد کنید:", reply_markup=cancel_kb)
+                        return {"ok": True}
+                    step["data"]["label"] = label
                     step["step"] = "limit"
+                    await _tg_wizard_save(chat_id)
                     msg_prompt = "Enter limit (GB, 0 = unlimited):" if lang == "en" else "حجم را وارد کنید (گیگابایت، 0 = نامحدود):"
-                    await send_telegram_message(chat_id, msg_prompt)
+                    await send_telegram_message(chat_id, msg_prompt, reply_markup=cancel_kb)
                 elif step["step"] == "limit":
                     try:
                         limit = float(text)
                     except (ValueError, TypeError):
-                        limit = 0
+                        await send_telegram_message(chat_id, "Invalid limit. Enter a number in GB (0 = unlimited):" if lang == "en" else "حجم نامعتبر است. یک عدد به گیگابایت وارد کنید (0 = نامحدود):", reply_markup=cancel_kb)
+                        return {"ok": True}
+                    if limit < 0:
+                        await send_telegram_message(chat_id, "Limit cannot be negative. Enter a number in GB (0 = unlimited):" if lang == "en" else "حجم نمی‌تواند منفی باشد. یک عدد به گیگابایت وارد کنید (0 = نامحدود):", reply_markup=cancel_kb)
+                        return {"ok": True}
                     step["data"]["limit"] = limit
                     step["step"] = "protocol"
+                    await _tg_wizard_save(chat_id)
                     msg_prompt = "Choose protocol (send one): vless-ws, vmess-ws, trojan-ws, ss-ws, xhttp-auto, xhttp-stream-one, xhttp-stream-up, xhttp-packet-up, socks5, mtproto, webproxy, http-proxy" if lang == "en" else "پروتکل را انتخاب کنید (یکی را بفرستید): vless-ws, vmess-ws, trojan-ws, ss-ws, xhttp-auto, xhttp-stream-one, xhttp-stream-up, xhttp-packet-up, socks5, mtproto, webproxy, http-proxy"
-                    await send_telegram_message(chat_id, msg_prompt)
+                    await send_telegram_message(chat_id, msg_prompt, reply_markup=cancel_kb)
                 elif step["step"] == "protocol":
                     proto = text.strip().lower()
                     if proto not in VALID_PROTOCOLS:
-                        await send_telegram_message(chat_id, "Invalid protocol. Send one of: vless-ws, vmess-ws, trojan-ws, ss-ws, xhttp-auto, xhttp-stream-one, xhttp-stream-up, xhttp-packet-up, socks5, mtproto, webproxy, http-proxy" if lang == "en" else "پروتکل نامعتبر است. یکی از این‌ها را بفرستید: vless-ws, vmess-ws, trojan-ws, ss-ws, xhttp-auto, xhttp-stream-one, xhttp-stream-up, xhttp-packet-up, socks5, mtproto, webproxy, http-proxy")
+                        await send_telegram_message(chat_id, "Invalid protocol. Send one of: vless-ws, vmess-ws, trojan-ws, ss-ws, xhttp-auto, xhttp-stream-one, xhttp-stream-up, xhttp-packet-up, socks5, mtproto, webproxy, http-proxy" if lang == "en" else "پروتکل نامعتبر است. یکی از این‌ها را بفرستید: vless-ws, vmess-ws, trojan-ws, ss-ws, xhttp-auto, xhttp-stream-one, xhttp-stream-up, xhttp-packet-up, socks5, mtproto, webproxy, http-proxy", reply_markup=cancel_kb)
                         return {"ok": True}
                     step["data"]["protocol"] = proto
                     step["step"] = "days"
+                    await _tg_wizard_save(chat_id)
                     msg_prompt = "Enter validity days (0 = unlimited):" if lang == "en" else "تعداد روز اعتبار را وارد کنید (0 = نامحدود):"
-                    await send_telegram_message(chat_id, msg_prompt)
+                    await send_telegram_message(chat_id, msg_prompt, reply_markup=cancel_kb)
                 elif step["step"] == "days":
                     try:
                         days = int(text)
                     except (ValueError, TypeError):
-                        days = 0
+                        await send_telegram_message(chat_id, "Invalid days. Enter a whole number of days (0 = unlimited):" if lang == "en" else "تعداد روز نامعتبر است. یک عدد صحیح وارد کنید (0 = نامحدود):", reply_markup=cancel_kb)
+                        return {"ok": True}
+                    if days < 0:
+                        await send_telegram_message(chat_id, "Days cannot be negative. Enter a whole number of days (0 = unlimited):" if lang == "en" else "تعداد روز نمی‌تواند منفی باشد. یک عدد صحیح وارد کنید (0 = نامحدود):", reply_markup=cancel_kb)
+                        return {"ok": True}
                     step["data"]["days"] = days
-                    label = step["data"]["label"]
-                    limit = step["data"]["limit"]
+                    label = step["data"].get("label")
+                    limit = step["data"].get("limit")
+                    if not label or limit is None:
+                        await _tg_wizard_clear(chat_id)
+                        await send_telegram_message(chat_id, "Creation state was lost. Please run /create again." if lang == "en" else "وضعیت ساخت از دست رفت. لطفاً دوباره /create را اجرا کنید.")
+                        return {"ok": True}
                     uid = str(uuid_lib.uuid4())
                     now = datetime.now(UTC).isoformat()
                     expires = None
                     if days > 0:
                         expires = (datetime.now(UTC) + timedelta(days=days)).isoformat()
-                    
+
                     _wizard_proto = step["data"].get("protocol", "vless-ws")
                     _wizard_psk = ""
                     if _wizard_proto == "ss-ws":
@@ -6517,10 +7125,14 @@ async def telegram_webhook(request: Request):
                         else:
                             _wizard_port = _next_free_webproxy_port()
                         if not _wizard_port:
-                            del TELEGRAM_USER_CREATE_STEPS[chat_id]
-                            telegram_create_timestamps.pop(chat_id, None)
+                            await _tg_wizard_clear(chat_id)
                             await send_telegram_message(chat_id, "No free WEB proxy port left (443, 2053, 2083, 2087, 2096, 8443 are all in use). Port 443 is shared, so a WEB proxy inbound can always be created on 443 with its own link for each user." if lang == "en" else "هیچ پورت WEB خالی نمانده است (443، 2053، 2083، 2087، 2096، 8443 همه در حال استفاده‌اند). پورت 443 مشترک است و هر کاربر لینک جدا دارد.")
                             return {"ok": True}
+                    _wizard_proxy_user = ""
+                    _wizard_proxy_pw = ""
+                    if _wizard_proto in ("socks5", "http-proxy"):
+                        _wizard_proxy_user = _gen_proxy_code()
+                        _wizard_proxy_pw = _wizard_proxy_user
                     link_data = {
                         "uid": uid, "label": label, "limit_bytes": int(limit*1073741824) if limit else 0, "used_bytes": 0,
                         "max_connections": 0, "created_at": now, "active": 1, "expires_at": expires,
@@ -6543,42 +7155,65 @@ async def telegram_webhook(request: Request):
                         "ech_preset": "",
                         "udp_enabled": 1, "outbound_mode": "auto", "gaming_profile": "off",
                         "ss_method": "2022-blake3-aes-256-gcm", "ss_psk": _wizard_psk, "owner_user_id": "", "outbound_proxy": "", "outbound_proxy_pass": "",
+                        "proxy_username": _wizard_proxy_user, "proxy_password": _wizard_proxy_pw,
                         "webproxy_token": _webproxy_new_token() if _wizard_proto == "webproxy" else "",
                         "webproxy_secret_enc": encrypt_proxy_password(_webproxy_new_secret_hex()) if _wizard_proto == "webproxy" else ""
                     }
+                    try:
+                        await db_execute(
+                            "INSERT INTO links (uid, label, limit_bytes, used_bytes, max_connections, created_at, active, expires_at, custom_path, custom_sni, custom_host, custom_fp, color, flag, fragment, ip_profile_id, naming_mode, tfo, ech_enabled, ech_sni, ech_doh, fragment_mode, fragment_length, fragment_interval, allow_insecure, random_path, enable_ipv6, smux_enabled, ip_limit, protocol, fingerprint, alpn, port, proxy_line_id, bypass_iran, bypass_china, bypass_russia, xray_dns_mode, xray_doh_url, xray_allowed_domains, udp_enabled, outbound_mode, gaming_profile, ss_method, ss_psk, owner_user_id, outbound_proxy, outbound_proxy_pass) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "INSERT INTO links (uid, label, limit_bytes, used_bytes, max_connections, created_at, active, expires_at, custom_path, custom_sni, custom_host, custom_fp, color, flag, fragment, ip_profile_id, naming_mode, tfo, ech_enabled, ech_sni, ech_doh, fragment_mode, fragment_length, fragment_interval, allow_insecure, random_path, enable_ipv6, smux_enabled, ip_limit, protocol, fingerprint, alpn, port, proxy_line_id, bypass_iran, bypass_china, bypass_russia, xray_dns_mode, xray_doh_url, xray_allowed_domains, udp_enabled, outbound_mode, gaming_profile, ss_method, ss_psk, owner_user_id, outbound_proxy, outbound_proxy_pass) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48)",
+                            (uid, label, link_data["limit_bytes"], link_data["used_bytes"], link_data["max_connections"], now, link_data["active"], expires,
+                             link_data["custom_path"], link_data["custom_sni"], link_data["custom_host"], link_data["custom_fp"],
+                             link_data["color"], link_data["flag"], link_data["fragment"], link_data["ip_profile_id"], link_data["naming_mode"],
+                             link_data["tfo"], link_data["ech_enabled"], link_data["ech_sni"], link_data["ech_doh"],
+                             link_data["fragment_mode"], link_data["fragment_length"], link_data["fragment_interval"],
+                             link_data["allow_insecure"], link_data["random_path"], link_data["enable_ipv6"],
+                             link_data["smux_enabled"], link_data["ip_limit"], link_data["protocol"],
+                             link_data["fingerprint"], link_data["alpn"], link_data["port"], link_data["proxy_line_id"],
+                             link_data["bypass_iran"], link_data["bypass_china"], link_data["bypass_russia"],
+                             link_data["xray_dns_mode"], link_data["xray_doh_url"], link_data["xray_allowed_domains"], link_data["udp_enabled"], link_data.get("outbound_mode", "auto"), link_data.get("gaming_profile", "off"), link_data.get("ss_method", "2022-blake3-aes-256-gcm"), link_data.get("ss_psk", ""), link_data.get("owner_user_id", ""), link_data.get("outbound_proxy", ""), link_data.get("outbound_proxy_pass", ""))
+                        )
+                    except Exception as exc:
+                        logger.error("telegram wizard link insert failed: " + str(exc))
+                        await _tg_wizard_clear(chat_id)
+                        await send_telegram_message(chat_id, "Failed to create the inbound (database error). Please try /create again." if lang == "en" else "ساخت اینباند ناموفق بود (خطای پایگاه داده). دوباره /create را امتحان کنید.")
+                        return {"ok": True}
                     async with LINKS_LOCK:
                         LINKS[uid] = link_data
-                    
-                    await db_execute(
-                        "INSERT INTO links (uid, label, limit_bytes, used_bytes, max_connections, created_at, active, expires_at, custom_path, custom_sni, custom_host, custom_fp, color, flag, fragment, ip_profile_id, naming_mode, tfo, ech_enabled, ech_sni, ech_doh, fragment_mode, fragment_length, fragment_interval, allow_insecure, random_path, enable_ipv6, smux_enabled, ip_limit, protocol, fingerprint, alpn, port, proxy_line_id, bypass_iran, bypass_china, bypass_russia, xray_dns_mode, xray_doh_url, xray_allowed_domains, udp_enabled, outbound_mode, gaming_profile, ss_method, ss_psk, owner_user_id, outbound_proxy, outbound_proxy_pass) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        "INSERT INTO links (uid, label, limit_bytes, used_bytes, max_connections, created_at, active, expires_at, custom_path, custom_sni, custom_host, custom_fp, color, flag, fragment, ip_profile_id, naming_mode, tfo, ech_enabled, ech_sni, ech_doh, fragment_mode, fragment_length, fragment_interval, allow_insecure, random_path, enable_ipv6, smux_enabled, ip_limit, protocol, fingerprint, alpn, port, proxy_line_id, bypass_iran, bypass_china, bypass_russia, xray_dns_mode, xray_doh_url, xray_allowed_domains, udp_enabled, outbound_mode, gaming_profile, ss_method, ss_psk, owner_user_id, outbound_proxy, outbound_proxy_pass) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48)",
-                        (uid, label, link_data["limit_bytes"], link_data["used_bytes"], link_data["max_connections"], now, link_data["active"], expires,
-                         link_data["custom_path"], link_data["custom_sni"], link_data["custom_host"], link_data["custom_fp"],
-                         link_data["color"], link_data["flag"], link_data["fragment"], link_data["ip_profile_id"], link_data["naming_mode"],
-                         link_data["tfo"], link_data["ech_enabled"], link_data["ech_sni"], link_data["ech_doh"],
-                         link_data["fragment_mode"], link_data["fragment_length"], link_data["fragment_interval"],
-                         link_data["allow_insecure"], link_data["random_path"], link_data["enable_ipv6"],
-                         link_data["smux_enabled"], link_data["ip_limit"], link_data["protocol"],
-                         link_data["fingerprint"], link_data["alpn"], link_data["port"], link_data["proxy_line_id"],
-                         link_data["bypass_iran"], link_data["bypass_china"], link_data["bypass_russia"],
-                         link_data["xray_dns_mode"], link_data["xray_doh_url"], link_data["xray_allowed_domains"], link_data["udp_enabled"], link_data.get("outbound_mode", "auto"), link_data.get("gaming_profile", "off"), link_data.get("ss_method", "2022-blake3-aes-256-gcm"), link_data.get("ss_psk", ""), link_data.get("owner_user_id", ""), link_data.get("outbound_proxy", ""), link_data.get("outbound_proxy_pass", ""))
-                    )
+                    if _wizard_proto == "webproxy" or _wizard_proto in ("socks5", "http-proxy"):
+                        try:
+                            await db_execute("UPDATE links SET webproxy_token = ?, webproxy_secret_enc = ?, proxy_username = ?, proxy_password = ? WHERE uid = ?", "UPDATE links SET webproxy_token = $1, webproxy_secret_enc = $2, proxy_username = $3, proxy_password = $4 WHERE uid = $5", (link_data.get("webproxy_token", ""), link_data.get("webproxy_secret_enc", ""), link_data.get("proxy_username", ""), link_data.get("proxy_password", ""), uid))
+                        except Exception as exc:
+                            logger.error("telegram wizard credential persist failed for " + uid + ": " + str(exc))
+                            await _tg_wizard_clear(chat_id)
+                            await send_telegram_message(chat_id, "Inbound saved but its credentials could not be stored. Delete it from the panel and try again." if lang == "en" else "اینباند ذخیره شد اما اعتبارهای آن ذخیره نشدند. آن را از پنل حذف کنید و دوباره امتحان کنید.")
+                            return {"ok": True}
+                    provision_ok = True
+                    provision_error = ""
                     if _wizard_proto in PROXY_PROTOCOLS:
-                        await _proxy_ensure_inbound_ports(link_data)
-                    if _wizard_proto == "mtproto":
-                        await _telemt_sync_link(link_data)
-                    if _wizard_proto == "webproxy":
-                        await db_execute("UPDATE links SET webproxy_token = ?, webproxy_secret_enc = ? WHERE uid = ?", "UPDATE links SET webproxy_token = $1, webproxy_secret_enc = $2 WHERE uid = $3", (link_data.get("webproxy_token", ""), link_data.get("webproxy_secret_enc", ""), uid))
-                        await _telemt_sync_link(link_data)
-                        await _proxy_ensure_inbound_ports(link_data)
-                    del TELEGRAM_USER_CREATE_STEPS[chat_id]
-                    telegram_create_timestamps.pop(chat_id, None)
+                        try:
+                            await _proxy_ensure_inbound_ports(link_data)
+                        except Exception as exc:
+                            provision_ok = False
+                            provision_error = str(exc)
+                            logger.error("telegram wizard port setup failed for " + uid + ": " + str(exc))
+                    if provision_ok and _wizard_proto in ("mtproto", "webproxy"):
+                        try:
+                            provision_ok, provision_error = await _telemt_sync_link(link_data)
+                        except Exception as exc:
+                            provision_ok = False
+                            provision_error = str(exc)
+                            logger.error("telegram wizard telemt sync failed for " + uid + ": " + str(exc))
+                    await _tg_wizard_clear(chat_id)
+                    if not provision_ok:
+                        await send_telegram_message(chat_id, "Inbound created in the panel, but the Telegram child did not accept it" + (": " + provision_error if provision_error else "") + ". The link is saved and provisioning will be retried automatically; it will not work until then." if lang == "en" else "اینباند در پنل ساخته شد، اما فرزند تلگرام آن را نپذیرفت" + (" : " + provision_error if provision_error else "") + ". لینک ذخیره شده و راه‌اندازی آن به‌صورت خودکار دوباره تلاش می‌شود؛ تا آن زمان کار نمی‌کند.")
+                        return {"ok": True}
                     _created_link = generate_protocol_link(uid, remark=label, extra=link_data, server_domain=get_domain())
                     success_msg = f"✅ Inbound created: {label}\n{_created_link}" if lang == "en" else f"✅ اینباند ساخته شد: {label}\n{_created_link}"
                     await send_telegram_message(chat_id, success_msg)
                 return {"ok": True}
-
-            await send_telegram_message(chat_id, "Unknown command. Try /help" if lang=="en" else "دستور ناشناخته. /help را امتحان کنید.")
+            await send_telegram_message(chat_id, "Unknown command. Try /help" if lang == "en" else "دستور ناشناخته. /help را امتحان کنید.")
 
     elif "callback_query" in update:
         query = update["callback_query"]
@@ -6587,14 +7222,15 @@ async def telegram_webhook(request: Request):
         if not chat_id or not data:
             return {"ok": False}
         admin_chat_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_chat_id'", "SELECT value FROM settings WHERE key = 'tg_chat_id'")
-        if not admin_chat_row or str(chat_id) != admin_chat_row["value"]:
+        is_admin = bool(admin_chat_row and str(chat_id) == admin_chat_row["value"])
+        await answer_callback(query.get("id"), None if is_admin else "⛔ No access.")
+        if not is_admin:
             return {"ok": True}
-        await answer_callback(query.get("id"))
-        lang = user_tg_langs.get(chat_id, default_tg_lang)
+        lang = await _tg_chat_lang(chat_id)
 
         if data in ("lang_en", "lang_fa"):
             chosen = "en" if data == "lang_en" else "fa"
-            user_tg_langs[chat_id] = chosen
+            await _tg_set_chat_lang(chat_id, chosen)
             await send_main_menu(chat_id, chosen)
             return {"ok": True}
 
@@ -6607,38 +7243,94 @@ async def telegram_webhook(request: Request):
                 ]})
             return {"ok": True}
 
+        if data == "wizard_cancel":
+            await _tg_wizard_clear(chat_id)
+            await send_telegram_message(chat_id, "Creation cancelled." if lang == "en" else "ساخت لغو شد.")
+            await send_main_menu(chat_id, lang)
+            return {"ok": True}
+
         if data == "stats":
             await send_telegram_message(chat_id, get_stats_message(lang))
         elif data == "users":
             await handle_telegram_users(chat_id)
+        elif data.startswith("users_page_"):
+            try:
+                _page = int(data[len("users_page_"):])
+            except (TypeError, ValueError):
+                _page = 0
+            await handle_telegram_users(chat_id, page=_page)
         elif data == "create_inbound":
             TELEGRAM_USER_CREATE_STEPS[chat_id] = {"step": "name", "data": {}}
             telegram_create_timestamps[chat_id] = time.time()
+            await _tg_wizard_save(chat_id)
             prompt = "Enter inbound name:" if lang == "en" else "نام اینباند را وارد کنید:"
-            await send_telegram_message(chat_id, prompt)
+            cancel_kb = {"inline_keyboard": [[{"text": "✖ Cancel" if lang == "en" else "✖ لغو", "callback_data": "wizard_cancel"}]]}
+            await send_telegram_message(chat_id, prompt, reply_markup=cancel_kb)
+        elif data == "revoke_pick":
+            await _tg_send_revoke_picker(chat_id, lang)
+        elif data.startswith("revoke_page_"):
+            try:
+                _page = int(data[len("revoke_page_"):])
+            except (TypeError, ValueError):
+                _page = 0
+            await _tg_send_revoke_picker(chat_id, lang, page=_page)
+        elif data.startswith("revokeconfirm_"):
+            _uid = data[len("revokeconfirm_"):]
+            async with LINKS_LOCK:
+                _link = LINKS.get(_uid)
+            if not _link:
+                await send_telegram_message(chat_id, "Inbound not found." if lang == "en" else "اینباند یافت نشد.")
+            else:
+                await _tg_revoke_inbound(chat_id, lang, _link)
+        elif data.startswith("revoke_"):
+            _uid = data[len("revoke_"):]
+            async with LINKS_LOCK:
+                _link = LINKS.get(_uid)
+            if not _link:
+                await send_telegram_message(chat_id, "Inbound not found." if lang == "en" else "اینباند یافت نشد.")
+            else:
+                _kb = {"inline_keyboard": [[{"text": "✅ Yes, revoke" if lang == "en" else "✅ بله، غیرفعال شود", "callback_data": "revokeconfirm_" + _uid}, {"text": "Cancel" if lang == "en" else "لغو", "callback_data": "revokecancel"}]]}
+                await send_telegram_message(chat_id, "Revoke " + str(_link["label"]) + " (" + _uid[:8] + ")?" if lang == "en" else "«" + str(_link["label"]) + "» غیرفعال شود؟", reply_markup=_kb)
+        elif data == "revokecancel":
+            await send_main_menu(chat_id, lang)
+        elif data == "traffic_pick":
+            await _tg_send_traffic_picker(chat_id, lang)
+        elif data.startswith("traffic_page_"):
+            try:
+                _page = int(data[len("traffic_page_"):])
+            except (TypeError, ValueError):
+                _page = 0
+            await _tg_send_traffic_picker(chat_id, lang, page=_page)
+        elif data.startswith("traffic_"):
+            _uid = data[len("traffic_"):]
+            async with LINKS_LOCK:
+                _link = LINKS.get(_uid)
+            if not _link:
+                await send_telegram_message(chat_id, "Inbound not found." if lang == "en" else "اینباند یافت نشد.")
+            else:
+                await _tg_send_traffic_message(chat_id, lang, _link)
         elif data.startswith("userinfo_"):
             uid = data.replace("userinfo_", "")
             await handle_telegram_user_info(chat_id, uid)
         elif data == "delete_user":
-            async with LINKS_LOCK:
-                _items = list(LINKS.values())[:20]
-            _kb = {"inline_keyboard": [[{"text": f"❌ {l['label']} ({l['uid'][:8]})", "callback_data": f"del_{l['uid']}"}] for l in _items]}
-            await send_telegram_message(chat_id, "Select an inbound to delete:" if lang == "en" else "اینباند مورد نظر برای حذف را انتخاب کنید:", reply_markup=_kb)
+            await _tg_send_delete_picker(chat_id, lang)
+        elif data.startswith("delete_page_"):
+            try:
+                _page = int(data[len("delete_page_"):])
+            except (TypeError, ValueError):
+                _page = 0
+            await _tg_send_delete_picker(chat_id, lang, page=_page)
         elif data.startswith("delconfirm_"):
             _uid = data[len("delconfirm_"):]
-            async with LINKS_LOCK:
-                _gone = LINKS.pop(_uid, None)
-            if _gone:
-                await db_execute("DELETE FROM links WHERE uid = ?", "DELETE FROM links WHERE uid = $1", (_uid,))
-                await send_telegram_message(chat_id, f"✅ Deleted: {_gone['label']}" if lang == "en" else f"✅ حذف شد: {_gone['label']}")
-            else:
-                await send_telegram_message(chat_id, "Inbound not found." if lang == "en" else "اینباند یافت نشد.")
+            await _tg_delete_inbound(chat_id, lang, _uid)
         elif data.startswith("del_"):
             _uid = data[len("del_"):]
             async with LINKS_LOCK:
                 _link = LINKS.get(_uid)
             if not _link:
                 await send_telegram_message(chat_id, "Inbound not found." if lang == "en" else "اینباند یافت نشد.")
+            elif is_default_inbound(_uid):
+                await send_telegram_message(chat_id, "The default inbound (This Server is Free) cannot be deleted." if lang == "en" else "اینباند پیش‌فرض (This Server is Free) قابل حذف نیست.")
             else:
                 _kb = {"inline_keyboard": [[{"text": "✅ Yes, delete" if lang == "en" else "✅ بله، حذف شود", "callback_data": f"delconfirm_{_uid}"}, {"text": "Cancel" if lang == "en" else "لغو", "callback_data": "delcancel"}]]}
                 await send_telegram_message(chat_id, f"Delete {_link['label']}? This cannot be undone." if lang == "en" else f"«{_link['label']}» حذف شود؟ این کار برگشت‌ناپذیر است.", reply_markup=_kb)
@@ -6647,7 +7339,18 @@ async def telegram_webhook(request: Request):
         elif data == "help":
             await send_telegram_message(chat_id, get_help_message(lang))
         else:
-            await send_telegram_message(chat_id, "Unknown action." if lang=="en" else "عملیات ناشناخته.")
+            await send_telegram_message(chat_id, "Unknown action." if lang == "en" else "عملیات ناشناخته.")
+
+    elif "edited_message" in update:
+        edited = update["edited_message"]
+        chat_id = edited.get("chat", {}).get("id")
+        if chat_id:
+            admin_chat_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_chat_id'", "SELECT value FROM settings WHERE key = 'tg_chat_id'")
+            if admin_chat_row and str(chat_id) == admin_chat_row["value"]:
+                lang = await _tg_chat_lang(chat_id)
+                await send_telegram_message(chat_id, "Edited messages are ignored. Send a new message instead." if lang == "en" else "پیام‌های ویرایش‌شده نادیده گرفته می‌شوند. پیام جدید بفرستید.")
+    else:
+        logger.debug("telegram webhook unhandled update type: " + ", ".join(sorted(str(k) for k in update.keys())))
 
     return {"ok": True}
 
@@ -6667,6 +7370,34 @@ async def not_found_handler(request, exc):
 app.add_middleware(CORSMiddleware, allow_origins=PANEL_ALLOWED_ORIGINS, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
 
 @app.middleware("http")
+async def csrf_protection(request: Request, call_next):
+    path = request.url.path or ""
+    parts = [part for part in path.strip("/").split("/") if part]
+    api_index = -1
+    if parts and parts[0] == "api":
+        api_index = 0
+    elif len(parts) > 1 and parts[1] == "api":
+        api_index = 1
+    if api_index >= 0 and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        rest = parts[api_index + 1:]
+        if rest and rest[0] not in ("login", "tg-webhook") and rest[0] != "v1":
+            auth_header = request.headers.get("Authorization", "")
+            if not auth_header.startswith("Bearer "):
+                expected = ""
+                for name in SESSION_COOKIE_NAMES:
+                    cookie_token = request.cookies.get(name, "")
+                    if cookie_token:
+                        payload = decode_jwt_token(cookie_token)
+                        if payload:
+                            expected = _csrf_token_for_payload(payload)
+                            break
+                provided = request.headers.get("X-CSRF-Token", "")
+                if not expected or not provided or not hmac_mod.compare_digest(provided, expected):
+                    return JSONResponse(status_code=403, content={"detail": "CSRF token missing or invalid"})
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def security_headers(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -6675,7 +7406,7 @@ async def security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
     response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' wss: https:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
-    proto = request.headers.get("x-forwarded-proto", "")
+    proto = request.headers.get("x-forwarded-proto", "") if _is_trusted_proto_peer(request) else ""
     if request.url.scheme == "https" or proto == "https":
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
@@ -6718,7 +7449,235 @@ DOH_ENABLED = True
 
 
 def verify_password(plain: str, hashed: str) -> bool:
-    return bcrypt.checkpw(plain.encode(), hashed.encode())
+    try:
+        return bcrypt.checkpw(plain.encode(), hashed.encode())
+    except (ValueError, TypeError) as exc:
+        logger.error("Password verification failed: stored hash is empty or corrupt: " + str(exc))
+        return False
+_MASKED_SECRET_SENTINEL = "••••••••••"
+_TRUSTED_DOMAIN_ENV_VARS = ("DOMAIN", "RAILWAY_PUBLIC_DOMAIN", "RENDER_EXTERNAL_URL")
+_LOGIN_FAILURES_BY_IP = {}
+_LOGIN_FAILURES_BY_IP_MAX = 1000
+_PROXY_LEGACY_FALLBACK_WARNED = False
+
+
+def _trusted_panel_domains():
+    domains = set()
+    for var in _TRUSTED_DOMAIN_ENV_VARS:
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
+        parsed = urlparse(raw)
+        host = (parsed.hostname or raw).strip().lower()
+        host = host.split(":")[0].strip()
+        if host:
+            domains.add(host)
+    return domains
+
+
+def _csrf_token_for_payload(payload):
+    jti = str((payload or {}).get("jti") or "")
+    material = hmac_mod.new(str(CONFIG["secret_key"]).encode(), ("csrf-token:" + jti).encode(), hashlib.sha256).hexdigest()
+    return material
+
+
+def _is_trusted_proto_peer(request):
+    peer = request.client.host if request.client else ""
+    peer = (peer or "").strip()
+    if not peer or peer == "unknown":
+        return False
+    return _is_trusted_proxy(peer) or _is_non_routable_ip(peer)
+
+
+def _request_is_secure(request):
+    if request.url.scheme == "https":
+        return True
+    if _is_trusted_proto_peer(request):
+        return request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+    return False
+
+
+async def _request_has_valid_session(request):
+    for name in SESSION_COOKIE_NAMES:
+        token = request.cookies.get(name, "")
+        if token:
+            payload = decode_jwt_token(token)
+            if payload and not await is_jwt_revoked(payload.get("jti", "")):
+                return True
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        payload = decode_jwt_token(auth_header.split(" ", 1)[1])
+        if payload and not await is_jwt_revoked(payload.get("jti", "")):
+            return True
+    return False
+
+
+def _login_failure_record(ip):
+    record = _LOGIN_FAILURES_BY_IP.get(ip)
+    if record is None:
+        if len(_LOGIN_FAILURES_BY_IP) >= _LOGIN_FAILURES_BY_IP_MAX:
+            _LOGIN_FAILURES_BY_IP.clear()
+        record = {"count": 0, "locked_until": 0.0}
+        _LOGIN_FAILURES_BY_IP[ip] = record
+    return record
+
+
+def _proxy_fernet_legacy():
+    if Fernet is None:
+        raise RuntimeError("Proxy password encryption is unavailable")
+    raw = hashlib.sha256(CONFIG["secret_key"].encode()).digest()
+    derived = base64.urlsafe_b64encode(raw)
+    return Fernet(derived)
+
+
+def _validate_proxy_encryption_key():
+    env_key = os.environ.get("PROXY_ENCRYPTION_KEY", "").strip()
+    if not env_key:
+        logger.warning("PROXY_ENCRYPTION_KEY is not set: proxy passwords are encrypted with a key derived from the JWT secret. Set an independent PROXY_ENCRYPTION_KEY (a Fernet key) to separate them; existing passwords keep decrypting through the legacy fallback.")
+        return
+    if Fernet is None:
+        raise RuntimeError("PROXY_ENCRYPTION_KEY is set but proxy password encryption is unavailable")
+    try:
+        Fernet(env_key.encode())
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("PROXY_ENCRYPTION_KEY is not a valid Fernet key: it must be a URL-safe base64 encoding of 32 random bytes (generate one with Fernet.generate_key()). " + str(exc))
+
+
+async def _proxy_encrypted_data_exists():
+    try:
+        for sqlite_q, pg_q in (
+            ("SELECT 1 FROM proxy_lines WHERE password LIKE ? LIMIT 1", "SELECT 1 FROM proxy_lines WHERE password LIKE $1 LIMIT 1"),
+            ("SELECT 1 FROM links WHERE webproxy_secret_enc LIKE ? LIMIT 1", "SELECT 1 FROM links WHERE webproxy_secret_enc LIKE $1 LIMIT 1"),
+            ("SELECT 1 FROM links WHERE outbound_proxy_pass LIKE ? LIMIT 1", "SELECT 1 FROM links WHERE outbound_proxy_pass LIKE $1 LIMIT 1"),
+        ):
+            row = await db_fetchone(sqlite_q, pg_q, ("gAAAAA%",))
+            if row:
+                return True
+        row = await db_fetchone("SELECT value FROM settings WHERE key = 'railway_token'", "SELECT value FROM settings WHERE key = 'railway_token'")
+        if row and str(row.get("value") or "").startswith("gAAAAA"):
+            return True
+    except Exception:
+        return True
+    return False
+
+
+def _chmod_secret_file(path):
+    try:
+        if path and os.path.exists(path):
+            os.chmod(path, 0o600)
+    except OSError as exc:
+        logger.warning("Could not restrict permissions on " + str(path) + ": " + str(exc))
+
+
+async def _ensure_telemt_root_child_token():
+    global _TELEMT_ROOT_CHILD_TOKEN
+    env_token = os.environ.get("TELEMT_ROOT_CHILD_TOKEN", "").strip()
+    if env_token and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", env_token):
+        _TELEMT_ROOT_CHILD_TOKEN = env_token
+        return
+    if env_token:
+        logger.warning("TELEMT_ROOT_CHILD_TOKEN in the environment is not a valid token, ignoring it and using a stored or generated token instead")
+    try:
+        stored = await db_fetchone(
+            "SELECT value FROM settings WHERE key = 'telemt_root_child_token'",
+            "SELECT value FROM settings WHERE key = 'telemt_root_child_token'"
+        )
+        if stored and stored["value"] and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", str(stored["value"]).strip()):
+            _TELEMT_ROOT_CHILD_TOKEN = str(stored["value"]).strip()
+            return
+        generated = secrets.token_hex(24)
+        await db_execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('telemt_root_child_token', ?)",
+            "INSERT INTO settings (key, value) VALUES ('telemt_root_child_token', $1) ON CONFLICT (key) DO UPDATE SET value = $1",
+            (generated,),
+        )
+        _TELEMT_ROOT_CHILD_TOKEN = generated
+    except Exception as exc:
+        logger.error("Could not read or store the telemt root child token, using a per-boot token: " + str(exc))
+        _TELEMT_ROOT_CHILD_TOKEN = secrets.token_hex(24)
+
+
+async def _bump_jwt_token_version():
+    global JWT_TOKEN_VERSION
+    JWT_TOKEN_VERSION = JWT_TOKEN_VERSION + 1
+    await db_execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('jwt_token_version', ?)",
+        "INSERT INTO settings (key, value) VALUES ('jwt_token_version', $1) ON CONFLICT (key) DO UPDATE SET value = $1",
+        (str(JWT_TOKEN_VERSION),),
+    )
+
+
+def _public_https_url_shape_ok(value):
+    text = str(value or "").strip()
+    if not text.startswith("https://"):
+        return False
+    parsed = urlparse(text)
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return False
+    if not _valid_host_name(parsed.hostname):
+        return False
+    try:
+        ipaddress.ip_address(parsed.hostname)
+        return False
+    except ValueError:
+        pass
+    if parsed.hostname.lower() == "localhost":
+        return False
+    return True
+
+
+async def _validate_public_https_url(value):
+    if not _public_https_url_shape_ok(value):
+        return False
+    ok, _ips = await validate_tunnel_target(urlparse(str(value).strip()).hostname)
+    return ok
+
+
+def _doh_response_question_end(message):
+    if len(message) < 12:
+        return None
+    qdcount = struct.unpack(">H", message[4:6])[0]
+    pos = 12
+    for _index in range(qdcount):
+        while pos < len(message):
+            length = message[pos]
+            pos += 1
+            if length == 0:
+                break
+            if length & 0xC0:
+                return None
+            pos += length
+        else:
+            return None
+        pos += 4
+        if pos > len(message):
+            return None
+    return pos
+
+
+def _doh_validate_response(query, response):
+    if len(response) < 12 or len(response) > 4096:
+        return False
+    if response[0:2] != query[0:2]:
+        return False
+    if not response[2] & 0x80:
+        return False
+    query_end = _doh_response_question_end(query)
+    response_end = _doh_response_question_end(response)
+    if query_end is None or response_end is None or query_end != response_end:
+        return False
+    return query[12:query_end] == response[12:response_end]
+
+
+async def _keepalive_target_allowed(url):
+    parsed = urlparse(str(url or ""))
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if parsed.hostname in ("127.0.0.1", "::1", "localhost"):
+        return True
+    ok, _ips = await validate_tunnel_target(parsed.hostname)
+    return ok
+
 
 def create_jwt_token(data: dict, expires_delta: timedelta = None) -> str:
     to_encode = data.copy()
@@ -6732,6 +7691,11 @@ def decode_jwt_token(token: str) -> Optional[dict]:
     except JWTError:
         return None
     if not payload.get("jti") or payload.get("ver") != JWT_TOKEN_VERSION:
+        return None
+    auth_time = payload.get("auth_time")
+    if auth_time is None:
+        auth_time = payload.get("iat")
+    if isinstance(auth_time, (int, float)) and time.time() - float(auth_time) > CONFIG["jwt_absolute_max_hours"] * 3600:
         return None
     return payload
 
@@ -6798,7 +7762,20 @@ async def cleanup_idle_connections():
         await asyncio.sleep(60)
         now = time.time()
         async with connections_lock:
-            idle = [cid for cid, info in connections.items() if now - info.get("last_active", 0) > 300]
+            _xhttp_seen = {}
+            for _sess in list(xhttp_sessions.values()):
+                _cid = _sess.get("conn_id")
+                if _cid:
+                    _xhttp_seen[_cid] = float(_sess.get("last_seen") or 0)
+            idle = []
+            for cid, info in connections.items():
+                _last = info.get("last_active")
+                if _last is None:
+                    _last = _xhttp_seen.get(cid, 0)
+                else:
+                    _last = max(float(_last or 0), _xhttp_seen.get(cid, 0))
+                if now - _last > 300:
+                    idle.append(cid)
         for cid in idle:
             ws = connection_sockets.get(cid)
             if ws:
@@ -6833,73 +7810,64 @@ telegram_report_lock = asyncio.Lock()
 
 async def telegram_reporter():
     while True:
-        interval_hours = 1
+        interval_hours = 1.0
         row = await db_fetchone("SELECT value FROM settings WHERE key = 'telegram_interval'",
                                 "SELECT value FROM settings WHERE key = 'telegram_interval'")
         if row and row["value"]:
             try:
                 interval_hours = float(row["value"])
             except (ValueError, TypeError):
-                interval_hours = 1
-        await asyncio.sleep(3600 * interval_hours)
+                interval_hours = 1.0
+        if interval_hours != interval_hours or interval_hours == float("inf") or interval_hours == float("-inf"):
+            logger.warning("telegram_interval is not a finite number; using 1 hour")
+            interval_hours = 1.0
+        if interval_hours < 0.25:
+            logger.warning("telegram_interval " + str(interval_hours) + " is below the 0.25 hour minimum; clamped to 0.25")
+            interval_hours = 0.25
+        elif interval_hours > 168.0:
+            logger.warning("telegram_interval " + str(interval_hours) + " is above the 168 hour maximum; clamped to 168")
+            interval_hours = 168.0
 
         en_row = await db_fetchone("SELECT value FROM settings WHERE key='telegram_report_enabled'",
                                    "SELECT value FROM settings WHERE key='telegram_report_enabled'")
-        if not en_row or en_row["value"] != "1":
-            continue
+        if en_row and en_row["value"] == "1":
+            async with telegram_report_lock:
+                token_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_bot_token'",
+                                              "SELECT value FROM settings WHERE key = 'tg_bot_token'")
+                chat_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_chat_id'",
+                                             "SELECT value FROM settings WHERE key = 'tg_chat_id'")
+                if token_row and chat_row and token_row["value"] and chat_row["value"]:
+                    try:
+                        chat_id = int(chat_row["value"])
+                    except (TypeError, ValueError):
+                        chat_id = None
+                    lang = await _tg_chat_lang(chat_id) if chat_id is not None else default_tg_lang
+                    msg = get_stats_message(lang)
+                    sent = await send_telegram_message(chat_row["value"], msg)
+                    if not sent:
+                        logger.warning("telegram reporter failed to deliver the stats report to chat " + str(chat_row["value"]))
 
-        async with telegram_report_lock:
-            token_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_bot_token'",
-                                          "SELECT value FROM settings WHERE key = 'tg_bot_token'")
-            chat_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_chat_id'",
-                                         "SELECT value FROM settings WHERE key = 'tg_chat_id'")
-            if not token_row or not chat_row or not token_row["value"] or not chat_row["value"]:
-                continue
-
-            total_bytes = stats["total_bytes"]
-            total_requests = stats["total_requests"]
-            if total_bytes == 0 and total_requests == 0:
-                continue
-
-            msg = (
-                f"📊 SulgX Panel Stats\n"
-                f"🕒 Uptime: {uptime()}\n"
-                f"🔗 Conns: {len(connections)}\n"
-                f"📦 Traffic: {round(total_bytes/(1024*1024),2)} MB\n"
-                f"📡 Requests: {total_requests}\n"
-                f"❌ Errors: {stats['total_errors']}"
-            )
-            url = f"https://api.telegram.org/bot{token_row['value']}/sendMessage"
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    await client.post(url, json={"chat_id": chat_row["value"], "text": msg})
-            except Exception:
-                pass
+        await asyncio.sleep(3600 * interval_hours)
 
 def _host_header_domain(request: Optional[Request] = None) -> str:
     if not request:
+        return ""
+    trusted = _trusted_panel_domains()
+    if not trusted:
         return ""
     for header in ("x-forwarded-host", "host"):
         raw = request.headers.get(header, "")
         if raw:
             host = raw.split(",")[0].strip().split(":")[0].strip().lower()
-            if host and host not in ("localhost", "127.0.0.1", "0.0.0.0", "::1") and re.match(r"^[a-z0-9.-]+$", host):
+            if host in trusted:
                 return host
     return ""
 
 
 def get_domain(request: Optional[Request] = None) -> str:
-    global _LAST_PUBLIC_DOMAIN
     host = _host_header_domain(request)
     if host:
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            if "." in host:
-                _LAST_PUBLIC_DOMAIN = host
         return host
-    if _LAST_PUBLIC_DOMAIN:
-        return _LAST_PUBLIC_DOMAIN
     for var in ("DOMAIN", "RAILWAY_PUBLIC_DOMAIN", "RENDER_EXTERNAL_URL"):
         val = os.environ.get(var)
         if val:
@@ -6954,6 +7922,9 @@ def get_effective_path(link: dict) -> str:
         return custom
     return default_path_for_protocol(source.get("protocol", ""))
 
+def _random_path_prefix(uid):
+    return hashlib.sha256(("sulgx-random-path-v1:" + str(uid or "")).encode("utf-8")).hexdigest()[:8]
+
 def generate_vless_link(uid: str, remark: str = "SulgX", address: str = None, extra: dict = None, server_domain: str = None) -> str:
     domain = server_domain or get_domain()
     cache_key = f"{uid}:{remark}:{address}:{domain}:" + (json.dumps(extra) if extra else '')
@@ -6963,7 +7934,7 @@ def generate_vless_link(uid: str, remark: str = "SulgX", address: str = None, ex
     path = get_effective_path(extra) if extra else DEFAULT_PATH
     path = path.replace("{uid}", uid)
     if extra and extra.get("random_path", False):
-        path = "/" + secrets.token_hex(4) + path
+        path = "/" + _random_path_prefix(uid) + path
     sni = (extra.get("custom_sni") or domain) if extra else domain
     host = (extra.get("custom_host") or domain) if extra else domain
     fragment = fragment_spec_for_link(extra) if extra else ""
@@ -6980,7 +7951,7 @@ def generate_vless_link(uid: str, remark: str = "SulgX", address: str = None, ex
         path = get_effective_path(extra) if extra else DEFAULT_PATH
         path = path.replace("{uid}", uid)
         if extra and extra.get("random_path", False):
-            path = "/" + secrets.token_hex(4) + path
+            path = "/" + _random_path_prefix(uid) + path
         params = {
             "encryption": "none", "security": "tls", "type": "ws",
             "host": host, "path": path, "sni": sni
@@ -7789,6 +8760,8 @@ def _forwarder_headers(request, host, client_ip):
         lower = key.lower()
         if lower in _FORWARDER_HOP_BY_HOP:
             continue
+        if lower in ("authorization", "cookie"):
+            continue
         if lower.startswith("x-forwarded-") or lower in ("forwarded",) or lower.startswith("cf-"):
             continue
         headers[key] = value
@@ -7798,16 +8771,32 @@ def _forwarder_headers(request, host, client_ip):
     return headers
 
 
+def _web_live_observe(uid, up_n, down_n):
+    uid = str(uid or "")
+    if not uid:
+        return
+    entry = _WEB_LIVE_BYTES.get(uid)
+    if entry is None:
+        entry = _WEB_LIVE_BYTES[uid] = [0, 0]
+    entry[0] += max(0, int(up_n or 0))
+    entry[1] += max(0, int(down_n or 0))
+
+
 async def _forward_http_to_telemt(request, uid, upstream_path, upstream_query=b"", body=b"", quota_uid=None):
     host = get_domain(request)
     client_ip = _forwarder_client_ip(request)
     port = _telemt_web_port_for_uid(uid)
     if not port:
         return JSONResponse(status_code=502, content={"ok": False, "detail": "telemt WEB child is not running for this inbound"})
+    eff_uid = quota_uid or uid
+    if _web_quota_remaining(eff_uid) == 0:
+        return JSONResponse(status_code=403, content={"ok": False, "detail": "traffic limit reached"})
     upstream = "http://127.0.0.1:" + str(port) + upstream_path
     if upstream_query:
         upstream += "?" + upstream_query.decode("latin-1")
     headers = _forwarder_headers(request, host, client_ip)
+    if body:
+        _web_live_observe(quota_uid or uid, len(body), 0)
     timeout = httpx.Timeout(70.0, connect=10.0)
     try:
         client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False)
@@ -7817,6 +8806,11 @@ async def _forward_http_to_telemt(request, uid, upstream_path, upstream_query=b"
         return JSONResponse(status_code=504, content={"ok": False, "detail": "upstream WEB proxy timed out"})
     except Exception as exc:
         return JSONResponse(status_code=502, content={"ok": False, "detail": "upstream WEB proxy error: " + str(exc)})
+    if body:
+        try:
+            await account_web(eff_uid, len(body), 0)
+        except Exception:
+            pass
     resp_headers = {k: v for k, v in resp.headers.items() if k.lower() not in _FORWARDER_HOP_BY_HOP}
     status = resp.status_code
     total = {"down": 0}
@@ -7825,7 +8819,11 @@ async def _forward_http_to_telemt(request, uid, upstream_path, upstream_query=b"
         try:
             async for chunk in resp.aiter_raw():
                 if chunk:
+                    remaining = _web_quota_remaining(eff_uid)
+                    if remaining is not None and total["down"] + len(chunk) > remaining:
+                        break
                     total["down"] += len(chunk)
+                    _web_live_observe(quota_uid or uid, 0, len(chunk))
                     yield chunk
         finally:
             try:
@@ -7838,9 +8836,7 @@ async def _forward_http_to_telemt(request, uid, upstream_path, upstream_query=b"
                 pass
             if total["down"]:
                 try:
-                    charged = await consume_quota_partial(quota_uid or uid, total["down"])
-                    if charged and quota_uid and quota_uid != _TELEMT_ROOT_CHILD_UID:
-                        _WEB_TOKEN_CHARGED[str(quota_uid)] = int(_WEB_TOKEN_CHARGED.get(str(quota_uid)) or 0) + int(charged)
+                    await account_web(eff_uid, 0, total["down"])
                 except Exception:
                     pass
 
@@ -7853,6 +8849,10 @@ async def _forward_ws_to_telemt(websocket, uid, upstream_path, quota_uid=None):
     port = _telemt_web_port_for_uid(uid)
     if not port:
         await websocket.close(code=1011)
+        return
+    eff_uid = quota_uid or uid
+    if _web_quota_remaining(eff_uid) == 0:
+        await websocket.close(code=1008, reason="traffic limit reached")
         return
     offered = websocket.headers.get("sec-websocket-protocol", "")
     subprotocols = [part.strip() for part in offered.split(",") if part.strip()] or None
@@ -7901,7 +8901,11 @@ async def _forward_ws_to_telemt(websocket, uid, upstream_path, quota_uid=None):
                     text = message.get("text")
                     data = text.encode("utf-8") if text else b""
                 if data:
+                    remaining = _web_quota_remaining(eff_uid)
+                    if remaining is not None and up_total + down_total + len(data) > remaining:
+                        break
                     up_total += len(data)
+                    _web_live_observe(quota_uid or uid, len(data), 0)
                     await upstream_ws.send(data)
         except Exception:
             pass
@@ -7920,7 +8924,11 @@ async def _forward_ws_to_telemt(websocket, uid, upstream_path, quota_uid=None):
                     continue
                 if isinstance(data, str):
                     data = data.encode("utf-8")
+                remaining = _web_quota_remaining(eff_uid)
+                if remaining is not None and up_total + down_total + len(data) > remaining:
+                    break
                 down_total += len(data)
+                _web_live_observe(quota_uid or uid, 0, len(data))
                 await websocket.send_bytes(data)
         except Exception:
             pass
@@ -7939,17 +8947,8 @@ async def _forward_ws_to_telemt(websocket, uid, upstream_path, quota_uid=None):
     except Exception:
         pass
     try:
-        if up_total:
-            charged = await consume_quota_partial(quota_uid or uid, up_total)
-            if charged and quota_uid and quota_uid != _TELEMT_ROOT_CHILD_UID:
-                _WEB_TOKEN_CHARGED[str(quota_uid)] = int(_WEB_TOKEN_CHARGED.get(str(quota_uid)) or 0) + int(charged)
-    except Exception:
-        pass
-    try:
-        if down_total:
-            charged = await consume_quota_partial(quota_uid or uid, down_total)
-            if charged and quota_uid and quota_uid != _TELEMT_ROOT_CHILD_UID:
-                _WEB_TOKEN_CHARGED[str(quota_uid)] = int(_WEB_TOKEN_CHARGED.get(str(quota_uid)) or 0) + int(charged)
+        if up_total or down_total:
+            await account_web(eff_uid, up_total, down_total)
     except Exception:
         pass
 
@@ -8265,18 +9264,23 @@ async def root(request: Request):
         return bridge
     if CAMOUFLAGE_URL:
         try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+            if not await _validate_public_https_url(CAMOUFLAGE_URL):
+                raise ValueError("camouflage URL is not a public https URL")
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
                 headers = {
                     "User-Agent": request.headers.get("user-agent", "Mozilla/5.0"),
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Accept-Language": "en-US,en;q=0.5",
                 }
                 resp = await client.get(CAMOUFLAGE_URL, headers=headers)
-                return Response(content=resp.text, media_type=resp.headers.get("content-type", "text/html"))
+                if resp.status_code != 200 or not resp.headers.get("content-type", "text/html").startswith("text/html"):
+                    raise ValueError("camouflage URL did not return HTML")
+                return Response(content=resp.text, media_type="text/html")
         except Exception:
             pass
     if LANDING_REDIRECT:
-        return RedirectResponse(LANDING_REDIRECT, status_code=302)
+        if await _validate_public_https_url(LANDING_REDIRECT):
+            return RedirectResponse(LANDING_REDIRECT, status_code=302)
     return HTMLResponse(content=LANDING_HTML)
 
 @app.get("/health")
@@ -8304,33 +9308,40 @@ async def get_panel_domain():
 @limiter.limit("5/minute")
 async def api_login(request: Request):
     now = time.time()
+    ip = get_real_remote_address(request)
     async with _LOGIN_LOCK:
+        ip_record = _login_failure_record(ip)
+        if now < ip_record["locked_until"]:
+            raise HTTPException(status_code=429, detail="Too many failed login attempts, try again later")
         if now < _LOGIN_FAILURES["locked_until"]:
             raise HTTPException(status_code=429, detail="Too many failed login attempts, try again later")
     body = await request.json()
     password = str(body.get("password") or "")
-    ip = get_real_remote_address(request)
     user_agent = request.headers.get("user-agent", "")
     success = verify_password(password, ADMIN_PASSWORD_HASH)
     spawn_background(log_login(ip, success, user_agent, "/api/login"))
     if not success:
         log_event("Auth", f"Failed login attempt from {ip}", ip, user_agent)
         async with _LOGIN_LOCK:
-            _LOGIN_FAILURES["count"] += 1
-            failures = _LOGIN_FAILURES["count"]
+            ip_record["count"] += 1
+            failures = ip_record["count"]
             if failures >= 5:
                 lock_seconds = min(900, 60 * int(2 ** (failures - 5)))
-                _LOGIN_FAILURES["locked_until"] = time.time() + lock_seconds
+                ip_record["locked_until"] = time.time() + lock_seconds
+            if now - _LOGIN_FAILURES["window_start"] > 600:
+                _LOGIN_FAILURES["count"] = 0
+                _LOGIN_FAILURES["window_start"] = now
+            _LOGIN_FAILURES["count"] += 1
+            if _LOGIN_FAILURES["count"] >= 50:
+                _LOGIN_FAILURES["locked_until"] = time.time() + 300
         raise HTTPException(status_code=401, detail="Invalid password")
     async with _LOGIN_LOCK:
-        _LOGIN_FAILURES["count"] = 0
-        _LOGIN_FAILURES["locked_until"] = 0.0
+        ip_record["count"] = 0
+        ip_record["locked_until"] = 0.0
     log_event("Auth", f"Successful panel login from {ip}", ip, user_agent)
-    token = create_jwt_token({"sub": "admin"})
+    token = create_jwt_token({"sub": "admin", "auth_time": int(time.time())})
     resp = JSONResponse({"ok": True})
-    forwarded_proto = request.headers.get("x-forwarded-proto", "")
-    is_secure = forwarded_proto == "https" or request.url.scheme == "https"
-    set_session_cookie(resp, token, is_secure)
+    set_session_cookie(resp, token, _request_is_secure(request))
     await asyncio.sleep(0)
     return resp
 
@@ -8435,6 +9446,12 @@ async def notify_telegram_login(ip: str, ua: str):
     )
     if lang_row and lang_row["value"] == 'fa':
         lang = 'fa'
+    try:
+        per_chat_row = await db_fetchone("SELECT value FROM settings WHERE key = ?", "SELECT value FROM settings WHERE key = $1", ("tg_lang_" + str(chat_row["value"]),))
+    except Exception:
+        per_chat_row = None
+    if per_chat_row and per_chat_row["value"] in ("en", "fa"):
+        lang = per_chat_row["value"]
 
     tmpl_row = await db_fetchone(
         "SELECT value FROM settings WHERE key = ?",
@@ -8507,15 +9524,10 @@ async def notify_telegram_login(ip: str, ua: str):
         pass
 
 @app.post("/api/logout")
-async def api_logout(request: Request):
+async def api_logout(request: Request, token: str = Depends(require_auth)):
     ip = get_real_remote_address(request)
     ua = request.headers.get("user-agent", "")
     await log_logout(ip, ua, "/api/logout")
-    auth_header = request.headers.get("Authorization", "")
-    token = auth_header.split(" ")[1] if auth_header.startswith("Bearer ") else ""
-    if not token:
-        cookie_name_for_token = await get_session_cookie_name()
-        token = request.cookies.get(cookie_name_for_token, "")
     tokens_to_revoke = set()
     if token:
         tokens_to_revoke.add(token)
@@ -8526,8 +9538,7 @@ async def api_logout(request: Request):
     for t in tokens_to_revoke:
         await revoke_jwt_token(t)
     resp = JSONResponse({"ok": True})
-    is_secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
-    clear_session_cookies(resp, is_secure)
+    clear_session_cookies(resp, _request_is_secure(request))
     return resp
 
 @app.get("/api/me")
@@ -8538,14 +9549,102 @@ async def api_me(token: str = Depends(require_auth)):
         expires_in = max(0, int(payload["exp"] - time.time()))
     return {"authenticated": True, "expires_in": expires_in}
 @app.post("/api/refresh")
+@limiter.limit("5/minute")
 async def api_refresh(request: Request, token: str = Depends(require_auth)):
+    old_payload = decode_jwt_token(token)
+    auth_time = old_payload.get("auth_time") if old_payload else None
+    if auth_time is None and old_payload is not None and old_payload.get("iat") is not None:
+        auth_time = old_payload.get("iat")
     await revoke_jwt_token(token)
-    new_token = create_jwt_token({"sub": "admin"})
+    new_token = create_jwt_token({"sub": "admin", "auth_time": int(auth_time) if isinstance(auth_time, (int, float)) else int(time.time())})
     resp = JSONResponse({"ok": True})
-    forwarded_proto = request.headers.get("x-forwarded-proto", "")
-    is_secure = forwarded_proto == "https" or request.url.scheme == "https"
-    set_session_cookie(resp, new_token, is_secure)
+    set_session_cookie(resp, new_token, _request_is_secure(request))
     return resp
+
+
+@app.get("/api/csrf-token")
+async def get_csrf_token(token: str = Depends(require_auth)):
+    payload = decode_jwt_token(token)
+    if not payload:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    return {"csrf_token": _csrf_token_for_payload(payload)}
+
+
+@app.post("/api/settings/reveal")
+@limiter.limit("5/minute")
+async def reveal_setting_secret(request: Request, _=Depends(require_auth)):
+    body = await request.json()
+    field = str(body.get("field") or "")
+    current = str(body.get("current_password") or "")
+    if field not in ("tg_bot_token", "railway_token", "tg_web_secret"):
+        raise HTTPException(status_code=400, detail="Unknown secret field")
+    if not verify_password(current, ADMIN_PASSWORD_HASH):
+        raise HTTPException(status_code=401, detail="Current password is incorrect")
+    if field == "tg_web_secret":
+        value = _WEB_BASE_SECRET_HEX or ""
+    elif field == "railway_token":
+        _rt_row = await db_fetchone("SELECT value FROM settings WHERE key = ?", "SELECT value FROM settings WHERE key = $1", ("railway_token",))
+        value = decrypt_proxy_password(str(_rt_row["value"])) if _rt_row and _rt_row.get("value") else ""
+    else:
+        _row = await db_fetchone("SELECT value FROM settings WHERE key = ?", "SELECT value FROM settings WHERE key = $1", ("tg_bot_token",))
+        value = _row["value"] if _row and _row.get("value") else ""
+    log_event("Security", "Admin revealed the stored " + field + " value")
+    return {"field": field, "value": value}
+
+
+@app.post("/api/links/{uid}/reveal")
+@limiter.limit("5/minute")
+async def reveal_link_secrets(uid: str, request: Request, _=Depends(require_auth)):
+    body = await request.json()
+    current = str(body.get("current_password") or "")
+    if not verify_password(current, ADMIN_PASSWORD_HASH):
+        raise HTTPException(status_code=401, detail="Current password is incorrect")
+    async with LINKS_LOCK:
+        link = LINKS.get(uid)
+        if not link:
+            raise HTTPException(status_code=404, detail="link not found")
+        link = dict(link)
+    log_event("Security", "Admin revealed stored secrets for inbound " + str(link.get("label", uid)))
+    return {"uid": uid, "ss_psk": link.get("ss_psk", "") or "", "proxy_password": link.get("proxy_password", "") or "", "webproxy_secret": _web_secret_hex_or_empty(link) if (link.get("protocol") or "") == "webproxy" else ""}
+
+
+@app.post("/api/sessions/revoke-all")
+@limiter.limit("3/minute")
+async def revoke_all_sessions(request: Request, token: str = Depends(require_auth)):
+    await revoke_jwt_token(token)
+    await _bump_jwt_token_version()
+    log_event("Security", "All admin sessions revoked")
+    return {"ok": True}
+
+
+@app.post("/api/sessions/revoke-others")
+@limiter.limit("3/minute")
+async def revoke_other_sessions(request: Request, token: str = Depends(require_auth)):
+    old_payload = decode_jwt_token(token)
+    auth_time = old_payload.get("auth_time") if old_payload else None
+    if auth_time is None and old_payload is not None and old_payload.get("iat") is not None:
+        auth_time = old_payload.get("iat")
+    await revoke_jwt_token(token)
+    await _bump_jwt_token_version()
+    new_token = create_jwt_token({"sub": "admin", "auth_time": int(auth_time) if isinstance(auth_time, (int, float)) else int(time.time())})
+    resp = JSONResponse({"ok": True})
+    set_session_cookie(resp, new_token, _request_is_secure(request))
+    log_event("Security", "All other admin sessions revoked")
+    return resp
+
+
+@app.post("/api/telegram/rotate-webhook-secret")
+@limiter.limit("3/minute")
+async def rotate_webhook_secret(request: Request, _=Depends(require_auth)):
+    secret = secrets.token_urlsafe(32)
+    await db_execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('tg_webhook_secret', ?)",
+        "INSERT INTO settings (key, value) VALUES ('tg_webhook_secret', $1) ON CONFLICT (key) DO UPDATE SET value = $1",
+        (secret,),
+    )
+    await set_telegram_webhook()
+    log_event("Security", "Telegram webhook secret rotated and webhook re-registered")
+    return {"ok": True}
 
 @app.post("/api/change-password")
 @limiter.limit("3/minute")
@@ -8575,6 +9674,12 @@ async def api_change_password(request: Request, token: str = Depends(require_aut
         (str(JWT_TOKEN_VERSION),),
     )
     log_event("Security", "Admin password changed")
+    _cred_path = os.path.join(os.path.dirname(CONFIG["db_path"]) or ".", "initial-credentials.txt")
+    try:
+        if os.path.exists(_cred_path):
+            os.remove(_cred_path)
+    except OSError as exc:
+        logger.warning("Could not delete " + _cred_path + " after password change: " + str(exc))
     return {"ok": True}
 
 @app.get("/api/settings")
@@ -8595,7 +9700,12 @@ async def get_settings(_=Depends(require_auth)):
         row = await db_fetchone("SELECT value FROM settings WHERE key = ?", "SELECT value FROM settings WHERE key = $1", (k,))
         result[k] = row["value"] if row else ""
     _rt_row = await db_fetchone("SELECT value FROM settings WHERE key = ?", "SELECT value FROM settings WHERE key = $1", ("railway_token",))
-    result["railway_token"] = decrypt_proxy_password(str(_rt_row["value"])) if _rt_row and _rt_row.get("value") else ""
+    _rt_value = decrypt_proxy_password(str(_rt_row["value"])) if _rt_row and _rt_row.get("value") else ""
+    result["railway_token"] = _MASKED_SECRET_SENTINEL if _rt_value else ""
+    result["railway_token_set"] = bool(_rt_value)
+    _tg_value = result.get("tg_bot_token") or ""
+    result["tg_bot_token"] = _MASKED_SECRET_SENTINEL if _tg_value else ""
+    result["tg_bot_token_set"] = bool(_tg_value)
     result["keep_alive_status"] = dict(KEEP_ALIVE_STATE)
     return result
 
@@ -8604,6 +9714,11 @@ async def save_settings(request: Request, _=Depends(require_auth)):
     global ENABLE_LOGGING, TIMEZONE_OFFSET, KEEP_ALIVE_ENABLED, KEEP_ALIVE_INTERVAL, KEEP_ALIVE_MODE, DEFAULT_PATH, DOH_ENABLED
     global STEALTH_MODE, LANDING_REDIRECT, CAMOUFLAGE_URL, SUB_FILENAME, PANEL_PREFIX, DEFAULT_XHTTP_PATH
     body = await request.json()
+    for _url_key in ("landing_redirect", "camouflage_url"):
+        if _url_key in body:
+            _url_value = str(body[_url_key] or "").strip()
+            if _url_value and not await _validate_public_https_url(_url_value):
+                raise HTTPException(status_code=400, detail=_url_key + " must be an https URL with a public hostname")
     keep_alive_value = None
     timezone_value = None
     if "keep_alive_interval" in body:
@@ -8621,6 +9736,8 @@ async def save_settings(request: Request, _=Depends(require_auth)):
               'default_protocol', 'default_ss_method', 'default_outbound_mode', 'default_gaming_profile',
               'ws_rate_max', 'ws_rate_window', 'sub_update_interval', 'max_xhttp_sessions',
               'railway_service_id', 'railway_environment_id', 'tcp_proxy_provider'):
+        if k == "tg_bot_token" and k in body and str(body[k]).strip() == _MASKED_SECRET_SENTINEL:
+            continue
         if k in body:
             val = str(body[k]).strip()
             await db_execute(
@@ -8630,11 +9747,12 @@ async def save_settings(request: Request, _=Depends(require_auth)):
             )
     if 'railway_token' in body:
         _rt = str(body['railway_token']).strip()
-        await db_execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES ('railway_token', ?)",
-            "INSERT INTO settings (key, value) VALUES ('railway_token', $1) ON CONFLICT (key) DO UPDATE SET value = $2",
-            (encrypt_proxy_password(_rt) if _rt else "",),
-        )
+        if _rt != _MASKED_SECRET_SENTINEL:
+            await db_execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('railway_token', ?)",
+                "INSERT INTO settings (key, value) VALUES ('railway_token', $1) ON CONFLICT (key) DO UPDATE SET value = $2",
+                (encrypt_proxy_password(_rt) if _rt else "",),
+            )
     if 'log_enabled' in body:
         ENABLE_LOGGING = body['log_enabled'] == '1'
     if 'keep_alive_enabled' in body:
@@ -8693,7 +9811,7 @@ async def save_settings(request: Request, _=Depends(require_auth)):
 @app.post("/api/settings/reset")
 @limiter.limit("3/minute")
 async def reset_settings(request: Request, _=Depends(require_auth)):
-    PROTECTED_KEYS = {'jwt_secret_key', 'admin_password_hash'}
+    PROTECTED_KEYS = {'jwt_secret_key', 'admin_password_hash', 'tg_web_secret', 'tg_webhook_secret', 'jwt_token_version', 'railway_token', 'tg_bot_token', 'tg_chat_id', 'telemt_root_child_token'}
     all_keys = await db_fetchall("SELECT key FROM settings", "SELECT key FROM settings")
     for row in all_keys:
         k = row["key"]
@@ -8722,6 +9840,7 @@ async def reset_settings(request: Request, _=Depends(require_auth)):
     CAMOUFLAGE_URL = ""
     SUB_FILENAME = ""
     PANEL_PREFIX = ""
+    asyncio.create_task(set_telegram_webhook())
     log_event("Settings", "All settings reset to defaults")
     return {"ok": True}
 
@@ -8729,18 +9848,28 @@ async def reset_settings(request: Request, _=Depends(require_auth)):
 async def sse_stats_live(_=Depends(require_auth)):
     async def event_stream():
         while True:
-            async with connections_lock: conn_count = len(connections)
+            try:
+                await asyncio.wait_for(_telemt_refresh_web_status(), timeout=6.0)
+            except Exception:
+                pass
             data = {
-                "active_connections": conn_count,
+                "active_connections": 0,
                 "sessions": active_users_snapshot(),
                 "total_traffic_mb": round(stats["total_bytes"]/(1024*1024),2),
                 "total_requests": stats["total_requests"],
                 "total_errors": stats["total_errors"],
                 "uptime": uptime(),
                 "timestamp": datetime.now(UTC).isoformat(),
+                "mtproto_unavailable": _mtproto_unavailable_on_host(),
             }
             await _flush_session_events()
-            data["session_stats"] = await session_event_stats(sum(int(s.get("session_count", 1) or 0) for s in data["sessions"]))
+            _sse_devices = sum(int(s.get("device_count") or 0) for s in data["sessions"])
+            _sse_connections = sum(int(s.get("session_count", 1) or 0) for s in data["sessions"])
+            data["active_connections"] = _sse_connections
+            data["devices"] = _sse_devices
+            data["connections"] = _sse_connections
+            data["cards"] = len(data["sessions"])
+            data["session_stats"] = await session_event_stats(_sse_connections, devices=_sse_devices, cards=len(data["sessions"]))
             yield f"data: {json.dumps(data)}\n\n"
             await asyncio.sleep(3)
     return StreamingResponse(event_stream(), media_type="text/event-stream")
@@ -8785,8 +9914,7 @@ async def _read_disk_usage():
 @app.get("/stats")
 async def get_stats(_=Depends(require_auth)):
     global TIMEZONE_OFFSET
-    async with connections_lock:
-        conn_count = len(connections)
+    conn_count = int(_live_session_counts()["total"])
     cpu = 0.0
     try:
         cpu = await asyncio.to_thread(psutil.cpu_percent, 0.1)
@@ -8812,11 +9940,6 @@ async def get_stats(_=Depends(require_auth)):
         hour_part = r["hour"][-5:] if len(r["hour"]) >= 5 else r["hour"]
         if hour_part in hourly_dict:
             hourly_dict[hour_part] = r["bytes"]
-    async with traffic_buffer_lock:
-        for h_key, b_val in traffic_buffer["hourly"].items():
-            hour_part = h_key[-5:] if len(h_key) >= 5 else h_key
-            if hour_part in hourly_dict:
-                hourly_dict[hour_part] += b_val
     sorted_hours = [f"{h:02d}:00" for h in range(24)]
     hourly_data = {h: hourly_dict[h] for h in sorted_hours}
     month_start = now.strftime("%Y-%m") + "-01"
@@ -8859,6 +9982,7 @@ async def get_stats(_=Depends(require_auth)):
         "monthly_usage_bytes": monthly_bytes,
         "monthly_limit_bytes": int(monthly_limit),
         "links_total_used_bytes": sum(int(l.get("used_bytes") or 0) + _live_proxy_unflushed_bytes(str(l.get("uid") or "")) for l in LINKS.values()),
+        "bare_web_bytes": dict(_BARE_WEB_METER),
         "db_fresh_at_boot": DB_FRESH_AT_BOOT,
         "db_path": DB_PATH_AT_BOOT,
         "db_backend": DB_BACKEND,
@@ -8938,7 +10062,7 @@ async def logs_size(_=Depends(require_auth)):
     total_chars = sum(len(json.dumps(log)) for log in error_logs)
     return {"count": len(error_logs), "size_kb": round(total_chars / 1024, 2)}
 
-SECRET_SETTING_KEYS = {"tg_bot_token", "jwt_secret_key", "admin_password_hash"}
+SECRET_SETTING_KEYS = {"tg_bot_token", "jwt_secret_key", "admin_password_hash", "tg_webhook_secret", "tg_web_secret", "railway_token", "telemt_root_child_token"}
 @app.get("/api/backup/full")
 async def full_backup(_=Depends(require_auth)):
     async with LINKS_LOCK:
@@ -8948,7 +10072,19 @@ async def full_backup(_=Depends(require_auth)):
     rows = await db_fetchall("SELECT key, value FROM settings", "SELECT key, value FROM settings")
     present_secrets = [r["key"] for r in rows if r["key"] in SECRET_SETTING_KEYS]
     settings = {r["key"]: r["value"] for r in rows if r["key"] not in SECRET_SETTING_KEYS}
-    backup = {"links": links, "addresses": addrs, "settings": settings, "secrets_excluded": sorted(present_secrets)}
+    clean_links = []
+    for link in links:
+        item = dict(link)
+        item["ss_psk"] = ""
+        item["ss_psk_set"] = bool(link.get("ss_psk"))
+        item["proxy_password"] = ""
+        item["proxy_password_set"] = bool(link.get("proxy_password"))
+        item["webproxy_secret_enc"] = ""
+        item["webproxy_secret_set"] = bool(link.get("webproxy_secret_enc"))
+        item["outbound_proxy_pass"] = ""
+        item["outbound_proxy_pass_set"] = bool(link.get("outbound_proxy_pass"))
+        clean_links.append(item)
+    backup = {"links": clean_links, "addresses": addrs, "settings": settings, "secrets_excluded": sorted(present_secrets)}
     return backup
 
 MAX_RESTORE_SIZE = 5 * 1024 * 1024
@@ -8973,7 +10109,13 @@ async def restore_backup(request: Request, _=Depends(require_auth)):
     if declared_size > MAX_RESTORE_SIZE:
         raise HTTPException(status_code=413, detail="Backup file too large")
     try:
-        body = await request.json()
+        raw_body = await request.body()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid backup JSON")
+    if len(raw_body) > MAX_RESTORE_SIZE:
+        raise HTTPException(status_code=413, detail="Backup file too large")
+    try:
+        body = json.loads(raw_body)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid backup JSON")
     if not isinstance(body, dict):
@@ -9230,7 +10372,7 @@ async def restore_backup(request: Request, _=Depends(require_auth)):
         async with LINKS_LOCK:
             LINKS.clear()
             LINKS.update(new_links)
-        stats["total_bytes"] = sum(item["used_bytes"] for item in clean_links)
+        _reconcile_stats_total()
         for _item in clean_links:
             await db_execute("UPDATE links SET mtproto_variant = ?, mtproto_domain = ?, vmess_security = ?, webproxy_token = ?, webproxy_secret_enc = ?, profile = ?, ech_preset = ?, xray_blocked_domains = ? WHERE uid = ?", "UPDATE links SET mtproto_variant = $1, mtproto_domain = $2, vmess_security = $3, webproxy_token = $4, webproxy_secret_enc = $5, profile = $6, ech_preset = $7, xray_blocked_domains = $8 WHERE uid = $9", (_item.get("mtproto_variant", "dd"), _item.get("mtproto_domain", "www.google.com"), _item.get("vmess_security", "auto") or "auto", _item.get("webproxy_token", "") or "", _item.get("webproxy_secret_enc", "") or "", _item.get("profile", "default") or "default", _item.get("ech_preset", "") or "", _item.get("xray_blocked_domains", "") or "", _item["uid"]))
     if "addresses" in body:
@@ -9505,7 +10647,7 @@ async def create_link(request: Request, _=Depends(require_auth)):
         _web_token = str(body.get("webproxy_token") or "").strip().lower()
         if _web_token:
             if not _webproxy_valid_token(_web_token):
-                raise HTTPException(status_code=400, detail="WEB proxy token must be 12 hex characters")
+                raise HTTPException(status_code=400, detail="WEB proxy token must be 12 or 24 hex characters")
             _token_conflict = _webproxy_token_conflict(_web_token)
             if _token_conflict is not None:
                 raise HTTPException(status_code=400, detail="WEB proxy token " + _web_token + " is already used by inbound '" + str(_token_conflict.get("label", "")) + "' (" + str(_token_conflict.get("uid", "")) + "). Each WEB proxy inbound needs its own token.")
@@ -9528,6 +10670,8 @@ async def create_link(request: Request, _=Depends(require_auth)):
         _conflict = _proxy_port_conflict(port, protocol)
         if _conflict is not None:
             raise HTTPException(status_code=400, detail=_proxy_port_conflict_detail(port, protocol, _conflict))
+    if protocol in WS_PROTOCOLS or protocol.startswith("xhttp-"):
+        port = _test_public_address(request)[3]
     if protocol in ("socks5", "http-proxy"):
         _user_conflict = _proxy_username_conflict(_proxy_user, exclude_uid=uid)
         if _user_conflict is not None:
@@ -9669,6 +10813,7 @@ async def create_link(request: Request, _=Depends(require_auth)):
     _mtproto_mask_warning = ""
     if protocol == "mtproto":
         _mtproto_tls_warning = await _mtproto_verify_live_tls(LINKS.get(uid) or {})
+        link_data["mtproto_tls_warning"] = _mtproto_tls_warning
         _mtproto_mask_warning = _mtproto_mask_domain_warning(mtproto_domain, request)
         if _mtproto_mask_warning:
             logger.warning("MTProto inbound " + uid + " uses the panel domain as its Fake-TLS mask domain")
@@ -9747,12 +10892,11 @@ async def list_links(request: Request, _=Depends(require_auth)):
     items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
     domain = get_domain(request)
 
-    async with connections_lock:
-        conn_count_by_uuid = {}
-        for info in connections.values():
-            uid = info.get("uuid")
-            if uid:
-                conn_count_by_uuid[uid] = conn_count_by_uuid.get(uid, 0) + 1
+    try:
+        await _telemt_refresh_web_status()
+    except Exception:
+        pass
+    conn_count_by_uuid = dict(_live_session_counts()["per_uid"])
 
     result = []
     skipped = 0
@@ -9857,7 +11001,8 @@ async def list_links(request: Request, _=Depends(require_auth)):
             "outbound_mode": extra["outbound_mode"],
             "gaming_profile": extra["gaming_profile"],
             "ss_method": extra["ss_method"],
-            "ss_psk": extra["ss_psk"],
+            "ss_psk": "",
+            "ss_psk_set": bool(extra["ss_psk"]),
             "vmess_security": extra["vmess_security"],
             "owner_user_id": extra["owner_user_id"],
             "owner_name": USER_NAMES.get(extra["owner_user_id"], ""),
@@ -9867,9 +11012,11 @@ async def list_links(request: Request, _=Depends(require_auth)):
             "mtproto_variant": extra["mtproto_variant"],
             "mtproto_domain": extra["mtproto_domain"],
             "webproxy_token": extra["webproxy_token"],
-            "webproxy_secret": _web_secret_hex_or_empty(row) if (row.get("protocol") or "") == "webproxy" else "",
+            "webproxy_secret": "",
+            "webproxy_secret_set": bool(_web_secret_hex_or_empty(row)) if (row.get("protocol") or "") == "webproxy" else False,
             "proxy_username": row.get("proxy_username", "") or "",
-            "proxy_password": row.get("proxy_password", "") or "",
+            "proxy_password": "",
+            "proxy_password_set": bool(row.get("proxy_password", "")),
             "proxy": _link_proxy_view(row, domain),
             "last_test_ok": bool(row.get("last_test_ok", 0)) if (row.get("protocol") or "") not in PROXY_PROTOCOLS else False,
             "last_test_ms": row.get("last_test_ms", 0) or 0 if (row.get("protocol") or "") not in PROXY_PROTOCOLS else 0,
@@ -9888,7 +11035,7 @@ async def list_inbounds(request: Request, _=Depends(require_auth)):
     await _ensure_web_base_secret()
     defs = get_inbound_definitions()
     _domain, _domain_source, _tls, public_port, _ws_scheme, _http_scheme = _test_public_address(request)
-    return {"inbounds": defs, "ws_rate_max": WS_RATE_MAX, "ws_rate_window": WS_RATE_WINDOW, "max_xhttp_sessions": MAX_XHTTP_SESSIONS, "xhttp_path": DEFAULT_XHTTP_PATH, "panel_port": public_port, "single_port_host": _is_single_port_host(), "socks_port": SOCKS_PORT, "mtproxy_port": TG_PROXY_PORT, "http_proxy_port": HTTP_PROXY_PORT, "webproxy_ports": list(WEBPROXY_PORTS), "webproxy_allowed_ports": _webproxy_allowed_ports(), "webproxy_public_port": WEBPROXY_PUBLIC_PORT, "proxy_default_ports": dict(PROXY_DEFAULT_PORTS), "proxy_bound_ports": sorted(_PROXY_MUX_PORTS), "proxy_bind_errors": {str(k): v for k, v in _PROXY_MUX_BIND_ERRORS.items()}, "web_bridge_ports": sorted(_WEB_BRIDGE_SERVERS.keys()), "web_bridge_errors": {str(k): v for k, v in _WEB_BRIDGE_ERRORS.items()}, "proxy_status": TG_PROXY_STATUS, "webproxy_status": dict(TELEMT_HEALTH), "listener_cards": await _listener_cards(public_port, request), "tg_web_secret": _WEB_BASE_SECRET_HEX or "", "tg_web_secret_source": _WEB_BASE_SECRET_SOURCE or ""}
+    return {"inbounds": defs, "ws_rate_max": WS_RATE_MAX, "ws_rate_window": WS_RATE_WINDOW, "max_xhttp_sessions": MAX_XHTTP_SESSIONS, "xhttp_path": DEFAULT_XHTTP_PATH, "panel_port": public_port, "single_port_host": _is_single_port_host(), "socks_port": SOCKS_PORT, "mtproxy_port": TG_PROXY_PORT, "http_proxy_port": HTTP_PROXY_PORT, "webproxy_ports": list(WEBPROXY_PORTS), "webproxy_allowed_ports": _webproxy_allowed_ports(), "webproxy_public_port": WEBPROXY_PUBLIC_PORT, "proxy_default_ports": dict(PROXY_DEFAULT_PORTS), "proxy_bound_ports": sorted(_PROXY_MUX_PORTS), "proxy_bind_errors": {str(k): v for k, v in _PROXY_MUX_BIND_ERRORS.items()}, "web_bridge_ports": sorted(_WEB_BRIDGE_SERVERS.keys()), "web_bridge_errors": {str(k): v for k, v in _WEB_BRIDGE_ERRORS.items()}, "proxy_status": TG_PROXY_STATUS, "webproxy_status": dict(TELEMT_HEALTH), "listener_cards": await _listener_cards(public_port, request), "tg_web_secret": "", "tg_web_secret_set": bool(_WEB_BASE_SECRET_HEX), "tg_web_secret_source": _WEB_BASE_SECRET_SOURCE or ""}
 
 
 @app.get("/api/outbounds")
@@ -10007,10 +11154,11 @@ async def list_users(_=Depends(require_auth)):
     rows = await db_fetchall("SELECT id, name, telegram_chat_id, notes, max_sessions, created_at FROM users ORDER BY created_at", "SELECT id, name, telegram_chat_id, notes, max_sessions, created_at FROM users ORDER BY created_at")
     async with LINKS_LOCK:
         links = list(LINKS.values())
+    _user_live_counts = _live_session_counts()["per_owner"]
     users = []
     for r in rows:
         owned = [l for l in links if l.get("owner_user_id") == r["id"]]
-        users.append({"id": r["id"], "name": r["name"], "telegram_chat_id": r.get("telegram_chat_id", ""), "notes": r.get("notes", ""), "max_sessions": int(r.get("max_sessions") or 0), "active_sessions": _user_session_count(r["id"]), "created_at": r["created_at"], "links": len(owned), "used_bytes": sum(l.get("used_bytes", 0) for l in owned), "limit_bytes": sum(l.get("limit_bytes", 0) for l in owned)})
+        users.append({"id": r["id"], "name": r["name"], "telegram_chat_id": r.get("telegram_chat_id", ""), "notes": r.get("notes", ""), "max_sessions": int(r.get("max_sessions") or 0), "active_sessions": int(_user_live_counts.get(r["id"], 0)), "created_at": r["created_at"], "links": len(owned), "used_bytes": sum(int(l.get("used_bytes", 0) or 0) + _live_proxy_unflushed_bytes(str(l.get("uid") or "")) for l in owned), "limit_bytes": sum(l.get("limit_bytes", 0) for l in owned)})
     return {"users": users}
 
 
@@ -10066,8 +11214,8 @@ async def user_links(user_id: str, request: Request, _=Depends(require_auth)):
         _user_socks = None
         if l.get("protocol") == "socks5" and _proxy_inbound_enabled(l):
             _user_socks = {"host": domain, "port": int(l.get("port") or PROXY_DEFAULT_PORTS.get("socks5", 1080)), "username": _proxy_creds_for_link(l)[0], "password": _proxy_creds_for_link(l)[1], "enabled": True}
-        items.append({"uid": l["uid"], "label": l["label"], "protocol": l.get("protocol", "vless-ws"), "active": bool(l["active"]), "used_bytes": l.get("used_bytes", 0), "limit_bytes": l.get("limit_bytes", 0), "expires_at": l.get("expires_at"), "protocol_link": generate_protocol_link(l["uid"], remark=f"SulgX-{l['label']}", extra=l, server_domain=domain), "outbound_proxy": l.get("outbound_proxy", ""), "outbound_proxy_has_pass": bool(l.get("outbound_proxy_pass", "")), "socks": _user_socks})
-    return {"user": {"id": row["id"], "name": row["name"]}, "links": items, "used_bytes": sum(l.get("used_bytes", 0) for l in owned), "limit_bytes": sum(l.get("limit_bytes", 0) for l in owned)}
+        items.append({"uid": l["uid"], "label": l["label"], "protocol": l.get("protocol", "vless-ws"), "active": bool(l["active"]), "used_bytes": int(l.get("used_bytes", 0) or 0) + _live_proxy_unflushed_bytes(str(l.get("uid") or "")), "limit_bytes": l.get("limit_bytes", 0), "expires_at": l.get("expires_at"), "protocol_link": generate_protocol_link(l["uid"], remark=f"SulgX-{l['label']}", extra=l, server_domain=domain), "outbound_proxy": l.get("outbound_proxy", ""), "outbound_proxy_has_pass": bool(l.get("outbound_proxy_pass", "")), "socks": _user_socks})
+    return {"user": {"id": row["id"], "name": row["name"]}, "links": items, "used_bytes": sum(int(l.get("used_bytes", 0) or 0) + _live_proxy_unflushed_bytes(str(l.get("uid") or "")) for l in owned), "limit_bytes": sum(l.get("limit_bytes", 0) for l in owned)}
 
 
 @app.get("/api/telegram-proxy")
@@ -10095,11 +11243,15 @@ async def telegram_proxy_status(request: Request, _=Depends(require_auth)):
     bot_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_bot_token'", "SELECT value FROM settings WHERE key = 'tg_bot_token'")
     chat_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_chat_id'", "SELECT value FROM settings WHERE key = 'tg_chat_id'")
     bot_configured = bool(bot_row and bot_row["value"] and chat_row and chat_row["value"])
+    if bot_configured and domain != "localhost" and not TELEGRAM_WEBHOOK_HEALTH.get("ok"):
+        asyncio.create_task(set_telegram_webhook())
     next_steps = []
     if domain == "localhost":
         next_steps.append("Set the DOMAIN environment variable to the panel public domain (for example sulgx.example.com), or open the panel through its public URL so the Host header carries the real domain. Until then every generated Telegram link uses localhost and will not work.")
     if not bot_configured:
         next_steps.append("Add the Bot Token and Chat ID in the Telegram Bot card above, then press Test so the panel can send alerts.")
+    if bot_configured and TELEGRAM_WEBHOOK_HEALTH.get("last_error"):
+        next_steps.append("Telegram webhook problem: " + str(TELEGRAM_WEBHOOK_HEALTH["last_error"]) + " Press Test on the Telegram Bot card to re-verify.")
     if not web_enabled:
         _web_err = (TG_PROXY_STATUS.get("webproxy", {}) or {}).get("error", "") or WEBPROXY_STATE.get("configure_error", "") or ""
         if _web_err:
@@ -10119,6 +11271,7 @@ async def telegram_proxy_status(request: Request, _=Depends(require_auth)):
         "domain_source": domain_source,
         "single_port_host": single_port_host,
         "bot_configured": bot_configured,
+        "webhook_health": dict(TELEGRAM_WEBHOOK_HEALTH),
         "stats": {k: v for k, v in (tgproxy.stats() if tgproxy is not None else {}).items() if k.startswith("mtproxy") or k.startswith("panel_forward") or k.startswith("dispatch_")},
         "webproxy": TG_PROXY_STATUS["webproxy"],
         "webproxy_status": dict(TELEMT_HEALTH),
@@ -10141,6 +11294,49 @@ async def telegram_proxy_status(request: Request, _=Depends(require_auth)):
     }
 
 
+@app.post("/api/telegram/test")
+async def telegram_test(request: Request, _=Depends(require_auth)):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    token_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_bot_token'", "SELECT value FROM settings WHERE key = 'tg_bot_token'")
+    chat_row = await db_fetchone("SELECT value FROM settings WHERE key = 'tg_chat_id'", "SELECT value FROM settings WHERE key = 'tg_chat_id'")
+    token = str(body.get("tg_bot_token") or "").strip() or (token_row["value"] if token_row and token_row["value"] else "")
+    chat_id = str(body.get("tg_chat_id") or "").strip() or (chat_row["value"] if chat_row and chat_row["value"] else "")
+    if not token or not chat_id:
+        return {"ok": False, "step": "config", "error": "Bot token and chat ID are required"}
+    me_ok, me, me_error = await _telegram_api_call(token, "getMe", {})
+    if not me_ok:
+        TELEGRAM_WEBHOOK_HEALTH["ok"] = False
+        TELEGRAM_WEBHOOK_HEALTH["last_error"] = "getMe failed: " + me_error
+        TELEGRAM_WEBHOOK_HEALTH["last_checked"] = datetime.now(UTC).isoformat()
+        return {"ok": False, "step": "getMe", "error": me_error}
+    webhook_ok = await set_telegram_webhook(token)
+    if not webhook_ok:
+        return {"ok": False, "step": "setWebhook", "error": TELEGRAM_WEBHOOK_HEALTH.get("last_error") or "setWebhook failed", "webhook_health": dict(TELEGRAM_WEBHOOK_HEALTH), "bot_username": str(me.get("username") or "")}
+    info_ok, info, info_error = await _telegram_api_call(token, "getWebhookInfo", {})
+    if not info_ok:
+        return {"ok": False, "step": "getWebhookInfo", "error": info_error, "webhook_health": dict(TELEGRAM_WEBHOOK_HEALTH), "bot_username": str(me.get("username") or "")}
+    TELEGRAM_WEBHOOK_HEALTH["ok"] = True
+    TELEGRAM_WEBHOOK_HEALTH["url"] = str(info.get("url") or "")
+    TELEGRAM_WEBHOOK_HEALTH["last_error"] = ""
+    TELEGRAM_WEBHOOK_HEALTH["last_checked"] = datetime.now(UTC).isoformat()
+    TELEGRAM_WEBHOOK_HEALTH["pending_update_count"] = int(info.get("pending_update_count") or 0)
+    TELEGRAM_WEBHOOK_HEALTH["last_error_message"] = str(info.get("last_error_message") or "")
+    try:
+        test_chat_id = int(chat_id)
+    except (TypeError, ValueError):
+        test_chat_id = chat_id
+    lang = await _tg_chat_lang(test_chat_id) if isinstance(test_chat_id, int) else default_tg_lang
+    test_text = "SulgX is connected" if lang == "en" else "SulgX متصل شد"
+    send_ok, _sent_result, send_error = await _telegram_api_call(token, "sendMessage", {"chat_id": chat_id, "text": test_text, "disable_web_page_preview": True})
+    if not send_ok:
+        return {"ok": False, "step": "sendMessage", "error": send_error or "test message could not be delivered", "webhook_health": dict(TELEGRAM_WEBHOOK_HEALTH), "bot_username": str(me.get("username") or "")}
+    return {"ok": True, "step": "sendMessage", "bot_username": str(me.get("username") or ""), "webhook_url": str(info.get("url") or ""), "pending_update_count": int(info.get("pending_update_count") or 0), "last_error_message": str(info.get("last_error_message") or ""), "webhook_health": dict(TELEGRAM_WEBHOOK_HEALTH)}
+
 
 @app.get("/tgweb")
 async def tgweb_retired(request: Request):
@@ -10155,27 +11351,58 @@ _SESSION_EVENT_PENDING = []
 _SESSION_EVENT_ENDS = []
 
 
+def _panel_local_now():
+    return datetime.now(UTC) + timedelta(hours=TIMEZONE_OFFSET)
+
+
 def _observe_session_event(row):
     conn_id = str(row.get("conn_id") or "")
     if not conn_id:
         return
     started = str(row.get("started_at") or "").strip()
     if started:
-        if _SESSION_EVENT_SEEN.get(conn_id) == started:
+        _key = (conn_id, started)
+        if _key in _SESSION_EVENT_SEEN:
             return
-    elif conn_id in _SESSION_EVENT_SEEN:
-        return
     else:
+        if any(_seen_conn == conn_id for _seen_conn, _seen_started in _SESSION_EVENT_SEEN):
+            return
         started = datetime.now(UTC).isoformat()
-    _SESSION_EVENT_SEEN[conn_id] = started
+        _key = (conn_id, started)
+    if len(_SESSION_EVENT_SEEN) >= _W7_SESSION_EVENT_SEEN_MAX:
+        _SESSION_EVENT_SEEN.pop(next(iter(_SESSION_EVENT_SEEN)))
+    _SESSION_EVENT_SEEN[_key] = started
+    if len(_SESSION_EVENT_PENDING) >= _W7_SESSION_EVENT_SEEN_MAX:
+        del _SESSION_EVENT_PENDING[0]
     _SESSION_EVENT_PENDING.append((conn_id, str(row.get("uid") or ""), str(row.get("client_ip") or ""), str(row.get("inbound_tag") or row.get("transport") or ""), str(row.get("transport") or ""), started))
 
 
 def _observe_session_end(conn_id, bytes_up=0, bytes_down=0):
     conn_id = str(conn_id or "")
-    if conn_id in _SESSION_EVENT_SEEN:
-        del _SESSION_EVENT_SEEN[conn_id]
-        _SESSION_EVENT_ENDS.append((conn_id, datetime.now(UTC).isoformat(), int(bytes_up or 0), int(bytes_down or 0)))
+    _keys = [k for k in list(_SESSION_EVENT_SEEN) if k[0] == conn_id]
+    for _key in _keys:
+        del _SESSION_EVENT_SEEN[_key]
+        if len(_SESSION_EVENT_ENDS) >= _W7_SESSION_EVENT_SEEN_MAX:
+            del _SESSION_EVENT_ENDS[0]
+        _SESSION_EVENT_ENDS.append((conn_id, _key[1], datetime.now(UTC).isoformat(), int(bytes_up or 0), int(bytes_down or 0)))
+
+
+async def _close_open_session_events():
+    try:
+        _ended = datetime.now(UTC).isoformat()
+        await db_execute("UPDATE session_events SET ended_at = ? WHERE ended_at = ''", "UPDATE session_events SET ended_at = $1 WHERE ended_at = ''", (_ended,))
+    except Exception as e:
+        logger.error(f"session_events boot close failed: {e}")
+
+
+async def _prune_session_events():
+    while True:
+        await asyncio.sleep(3600)
+        try:
+            _cutoff = (datetime.now(UTC) - timedelta(days=_W7_SESSION_EVENT_RETENTION_DAYS)).isoformat()
+            await db_execute("DELETE FROM session_events WHERE started_at < ?", "DELETE FROM session_events WHERE started_at < $1", (_cutoff,))
+        except Exception as e:
+            logger.error(f"session_events prune failed: {e}")
 
 
 async def _flush_session_events():
@@ -10188,48 +11415,99 @@ async def _flush_session_events():
             logger.error(f"session_events insert failed: {e}")
     ends = _SESSION_EVENT_ENDS[:]
     del _SESSION_EVENT_ENDS[:]
-    for conn_id, ended, end_up, end_down in ends:
+    for conn_id, started, ended, end_up, end_down in ends:
         try:
-            row = await db_fetchone("SELECT MAX(id) AS max_id FROM session_events WHERE conn_id = ? AND ended_at = ''", "SELECT MAX(id) AS max_id FROM session_events WHERE conn_id = $1 AND ended_at = ''", (conn_id,))
-            if row and row.get("max_id") is not None:
-                await db_execute("UPDATE session_events SET ended_at = ?, bytes_up = ?, bytes_down = ? WHERE id = ?", "UPDATE session_events SET ended_at = $1, bytes_up = $2, bytes_down = $3 WHERE id = $4", (ended, end_up, end_down, int(row["max_id"])))
+            row = await db_fetchone("SELECT id AS row_id FROM session_events WHERE conn_id = ? AND started_at = ? AND ended_at = '' ORDER BY id DESC LIMIT 1", "SELECT id AS row_id FROM session_events WHERE conn_id = $1 AND started_at = $2 AND ended_at = '' ORDER BY id DESC LIMIT 1", (conn_id, started))
+            if row and row.get("row_id") is not None:
+                await db_execute("UPDATE session_events SET ended_at = ?, bytes_up = ?, bytes_down = ? WHERE id = ?", "UPDATE session_events SET ended_at = $1, bytes_up = $2, bytes_down = $3 WHERE id = $4", (ended, end_up, end_down, int(row["row_id"])))
         except Exception as e:
             logger.error(f"session_events end update failed: {e}")
 
 
-async def session_event_stats(online):
-    now = datetime.now(UTC)
-    today = now.strftime("%Y-%m-%d")
-    month = now.strftime("%Y-%m")
+async def session_event_stats(online, devices=None, cards=None):
+    _devices = int(devices) if devices is not None else int(online or 0)
+    _cards = int(cards) if cards is not None else 0
+    now_local = _panel_local_now()
+    day_start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_start_utc = day_start_local - timedelta(hours=TIMEZONE_OFFSET)
+    day_end_utc = day_start_utc + timedelta(days=1)
+    month_start_local = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    month_start_utc = month_start_local - timedelta(hours=TIMEZONE_OFFSET)
+    if now_local.month == 12:
+        next_month_local = month_start_local.replace(year=now_local.year + 1, month=1)
+    else:
+        next_month_local = month_start_local.replace(month=now_local.month + 1)
+    month_end_utc = next_month_local - timedelta(hours=TIMEZONE_OFFSET)
+    day_start = day_start_utc.strftime("%Y-%m-%dT%H:%M:%S")
+    day_end = day_end_utc.strftime("%Y-%m-%dT%H:%M:%S")
+    month_start = month_start_utc.strftime("%Y-%m-%dT%H:%M:%S")
+    month_end = month_end_utc.strftime("%Y-%m-%dT%H:%M:%S")
     try:
-        today_row = await db_fetchone("SELECT COUNT(*) AS n FROM session_events WHERE substr(started_at, 1, 10) = ?", "SELECT COUNT(*) AS n FROM session_events WHERE substring(started_at from 1 for 10) = $1", (today,))
-        month_row = await db_fetchone("SELECT COUNT(*) AS n FROM session_events WHERE substr(started_at, 1, 7) = ?", "SELECT COUNT(*) AS n FROM session_events WHERE substring(started_at from 1 for 7) = $1", (month,))
+        today_row = await db_fetchone("SELECT COUNT(*) AS n, COALESCE(SUM(bytes_up), 0) AS up, COALESCE(SUM(bytes_down), 0) AS down FROM session_events WHERE started_at >= ? AND started_at < ?", "SELECT COUNT(*) AS n, COALESCE(SUM(bytes_up), 0) AS up, COALESCE(SUM(bytes_down), 0) AS down FROM session_events WHERE started_at >= $1 AND started_at < $2", (day_start, day_end))
+        month_row = await db_fetchone("SELECT COUNT(*) AS n, COALESCE(SUM(bytes_up), 0) AS up, COALESCE(SUM(bytes_down), 0) AS down FROM session_events WHERE started_at >= ? AND started_at < ?", "SELECT COUNT(*) AS n, COALESCE(SUM(bytes_up), 0) AS up, COALESCE(SUM(bytes_down), 0) AS down FROM session_events WHERE started_at >= $1 AND started_at < $2", (month_start, month_end))
         unique_row = await db_fetchone("SELECT COUNT(DISTINCT ip) AS n FROM session_events WHERE ip <> ''", "SELECT COUNT(DISTINCT ip) AS n FROM session_events WHERE ip <> ''")
-        return {"online": int(online or 0), "today": int((today_row or {}).get("n") or 0), "month": int((month_row or {}).get("n") or 0), "unique_ips": int((unique_row or {}).get("n") or 0)}
+        return {"online": _devices, "devices": _devices, "connections": int(online or 0), "cards": _cards, "today": int((today_row or {}).get("n") or 0), "month": int((month_row or {}).get("n") or 0), "unique_ips": int((unique_row or {}).get("n") or 0), "today_bytes_up": int((today_row or {}).get("up") or 0), "today_bytes_down": int((today_row or {}).get("down") or 0), "month_bytes_up": int((month_row or {}).get("up") or 0), "month_bytes_down": int((month_row or {}).get("down") or 0)}
     except Exception as e:
         logger.error(f"session_event_stats failed: {e}")
-        return {"online": int(online or 0), "today": 0, "month": 0, "unique_ips": 0}
+        return {"online": _devices, "devices": _devices, "connections": int(online or 0), "cards": _cards, "today": 0, "month": 0, "unique_ips": 0, "today_bytes_up": 0, "today_bytes_down": 0, "month_bytes_up": 0, "month_bytes_down": 0}
+
+
+def _proxy_live_session_count():
+    total = 0
+    if tgproxy is not None:
+        try:
+            total += len(tgproxy.active_proxy_sessions() or [])
+        except Exception:
+            pass
+    try:
+        for link in LINKS.values():
+            if (link.get("protocol") or "") == "webproxy" and link.get("active"):
+                sessions = _web_sessions_for_uid(str(link.get("uid") or ""))
+                if isinstance(sessions, list):
+                    total += len(sessions)
+                elif isinstance(sessions, int):
+                    total += sessions
+    except Exception:
+        pass
+    return total
+
+
+def _snapshot_bps(prev, now, up, down):
+    if prev is None:
+        return 0, 0, (now, up, down, 0, 0)
+    _prev_time = float(prev[0] or 0)
+    if now - _prev_time < _W7_BPS_MIN_INTERVAL_SECONDS:
+        _prev_up_bps = int(prev[3]) if len(prev) > 3 else 0
+        _prev_down_bps = int(prev[4]) if len(prev) > 4 else 0
+        return _prev_up_bps, _prev_down_bps, prev
+    _dt = max(now - _prev_time, 0.001)
+    _up_bps = max(0, int((up - int(prev[1])) / _dt))
+    _down_bps = max(0, int((down - int(prev[2])) / _dt))
+    return _up_bps, _down_bps, (now, up, down, _up_bps, _down_bps)
 
 
 def active_sessions_snapshot():
     now = time.time()
     out = []
     live = set()
+    _proxy_keys = set()
+    if tgproxy is not None:
+        try:
+            for _ps in tgproxy.active_proxy_sessions():
+                _plink = _link_for_proxy_session(_ps.get("username") or "")
+                _puid = str(_plink.get("uid") or "") if _plink else str(_ps.get("username") or "")
+                _proxy_keys.add((_puid, _normalize_client_ip(_ps.get("client_ip", ""))))
+        except Exception:
+            _proxy_keys = set()
     for cid, info in list(connections.items()):
-        live.add(cid)
         uid = info.get("uuid") or ""
+        if str(info.get("protocol") or "") in ("socks5", "http-proxy") and (uid, _normalize_client_ip(info.get("ip", ""))) in _proxy_keys:
+            continue
+        live.add(cid)
         link = LINKS.get(uid)
         up = int(info.get("bytes_up", 0) or 0)
         down = int(info.get("bytes_down", 0) or 0)
-        prev = _ACTIVE_LAST.get(cid)
-        if prev:
-            dt = max(now - prev[0], 0.001)
-            up_bps = max(0, int((up - prev[1]) / dt))
-            down_bps = max(0, int((down - prev[2]) / dt))
-        else:
-            up_bps = 0
-            down_bps = 0
-        _ACTIVE_LAST[cid] = (now, up, down)
+        up_bps, down_bps, _ACTIVE_LAST[cid] = _snapshot_bps(_ACTIVE_LAST.get(cid), now, up, down)
         limit = int(link.get("limit_bytes", 0) or 0) if link else 0
         used = int(link.get("used_bytes", 0) or 0) if link else 0
         owner = (link.get("owner_user_id") or "") if link else ""
@@ -10261,7 +11539,7 @@ def active_sessions_snapshot():
             "unflushed_bytes": 0,
             "total_bps": 0,
             "max_connections": int(link.get("max_connections", 0) or 0) if link else 0,
-            "link_sessions": _link_session_count(uid),
+            "link_sessions": 0,
         })
     if tgproxy is not None:
         try:
@@ -10273,15 +11551,7 @@ def active_sessions_snapshot():
             live.add(sid)
             up = int(s.get("bytes_up", 0) or 0)
             down = int(s.get("bytes_down", 0) or 0)
-            prev = _ACTIVE_LAST.get(sid)
-            if prev:
-                dt = max(now - prev[0], 0.001)
-                up_bps = max(0, int((up - prev[1]) / dt))
-                down_bps = max(0, int((down - prev[2]) / dt))
-            else:
-                up_bps = 0
-                down_bps = 0
-            _ACTIVE_LAST[sid] = (now, up, down)
+            up_bps, down_bps, _ACTIVE_LAST[sid] = _snapshot_bps(_ACTIVE_LAST.get(sid), now, up, down)
             link = _link_for_proxy_session(s.get("username") or "")
             _row_uid = str(link.get("uid") or "") if link else str(s.get("username") or "")
             proto = s.get("protocol", "")
@@ -10292,10 +11562,18 @@ def active_sessions_snapshot():
             unflushed = max(0, int(s.get("bytes_up", 0) or 0) + int(s.get("bytes_down", 0) or 0) - flushed)
             used = used + unflushed
             owner = (link.get("owner_user_id") or "") if link else ""
+            if link:
+                _proxy_label = link.get("label", "")
+            elif proto == "mtproto" and _row_uid:
+                _proxy_label = "MTProto (" + _row_uid + ")"
+            elif proto == "mtproto":
+                _proxy_label = "MTProto (shared secret)"
+            else:
+                _proxy_label = ""
             out.append({
                 "conn_id": sid,
                 "uid": _row_uid,
-                "label": link.get("label", "") if link else ("MTProto (shared secret)" if proto == "mtproto" else ""),
+                "label": _proxy_label,
                 "user": USER_NAMES.get(owner, owner) if owner else "",
                 "owner_user_id": owner,
                 "inbound_tag": "socks5-in" if proto == "socks5" else ("http-proxy-in" if proto == "http-proxy" else "mtproxy-in"),
@@ -10321,43 +11599,94 @@ def active_sessions_snapshot():
                 "total_bps": 0,
                 "bytes_flushed": flushed,
                 "max_connections": int(link.get("max_connections", 0) or 0) if link else 0,
-                "link_sessions": _link_session_count(_row_uid) + _proxy_session_count(_row_uid),
+                "link_sessions": 0,
             })
+    _cache_age_s, _cache_error, _cache_stale = _telemt_web_cache_state()
+    _web_collected = []
     for _wlink in [l for l in LINKS.values() if (l.get("protocol") or "") == "webproxy" and l.get("active")]:
         _wuid = str(_wlink.get("uid", ""))
         _wsessions = _web_sessions_for_uid(_wuid)
         if isinstance(_wsessions, list):
-            web_sessions = _wsessions
+            _web_rows = _wsessions
+            _web_count_only = False
         elif isinstance(_wsessions, int) and _wsessions > 0:
-            web_sessions = [{"id": "aggregate-" + str(i), "bytes_up": 0, "bytes_down": 0, "started_at": "", "client_ip": ""} for i in range(_wsessions)]
+            _web_rows = [{"session_ref": "count-only-" + str(i)} for i in range(_wsessions)]
+            _web_count_only = True
         else:
-            web_sessions = []
-        for s in web_sessions:
-            sid = "proxy:web:" + _wuid + ":" + str(s.get("id", ""))
-            web_ip = _normalize_client_ip(s.get("client_ip") or s.get("remote_ip") or s.get("ip") or s.get("peer_ip") or s.get("client") or "")
+            _web_rows = []
+            _web_count_only = False
+        if _web_rows:
+            _web_collected.append((_wlink, _wuid, _web_rows, _web_count_only))
+    _total_web_rows = sum(len(_rows) for _, _, _rows, _ in _web_collected)
+    _fwd_up_total = 0
+    _fwd_down_total = 0
+    _web_speeds = {}
+    for _wlink, _wuid, _web_rows, _web_count_only in _web_collected:
+        _live = _WEB_LIVE_BYTES.get(_wuid) or [0, 0]
+        _live_up = int(_live[0] or 0)
+        _live_down = int(_live[1] or 0)
+        _live_prev = _WEB_LIVE_LAST.get(_wuid)
+        if _live_prev:
+            _live_dt = max(now - _live_prev[0], 0.001)
+            _fwd_up = max(0, int((_live_up - _live_prev[1]) / _live_dt))
+            _fwd_down = max(0, int((_live_down - _live_prev[2]) / _live_dt))
+        else:
+            _fwd_up = 0
+            _fwd_down = 0
+        _WEB_LIVE_LAST[_wuid] = (now, _live_up, _live_down)
+        _fwd_up_total += _fwd_up
+        _fwd_down_total += _fwd_down
+        _web_speeds[_wuid] = (_live_up, _live_down, _fwd_up, _fwd_down)
+    _web_use_fallback = bool(_TELEMT_WEB_FALLBACK.get("active")) and _fwd_up_total == 0 and _fwd_down_total == 0 and _total_web_rows > 0
+    if _web_use_fallback:
+        _fb_up = int(_TELEMT_WEB_FALLBACK.get("runtime_up") or 0) // _total_web_rows
+        _fb_down = int(_TELEMT_WEB_FALLBACK.get("runtime_down") or 0) // _total_web_rows
+        _fb_up_bps = int(_TELEMT_WEB_FALLBACK.get("runtime_up_bps") or 0) // _total_web_rows
+        _fb_down_bps = int(_TELEMT_WEB_FALLBACK.get("runtime_down_bps") or 0) // _total_web_rows
+    else:
+        _fb_up = 0
+        _fb_down = 0
+        _fb_up_bps = 0
+        _fb_down_bps = 0
+    for _wlink, _wuid, _web_rows, _web_count_only in _web_collected:
+        _live_up, _live_down, _fwd_up, _fwd_down = _web_speeds[_wuid]
+        _n_web = len(_web_rows) or 1
+        if _web_use_fallback:
+            _share_up = _fb_up
+            _share_down = _fb_down
+            _share_up_bps = _fb_up_bps
+            _share_down_bps = _fb_down_bps
+        else:
+            _share_up = _live_up // _n_web
+            _share_down = _live_down // _n_web
+            _share_up_bps = _fwd_up // _n_web
+            _share_down_bps = _fwd_down // _n_web
+        for s in _web_rows:
+            sid = "proxy:web:" + _wuid + ":" + str(s.get("session_ref") or s.get("trace_session_id") or "")
+            web_ip = _web_session_client_ip(s, _wuid)
             live.add(sid)
-            up = int(s.get("bytes_up", 0) or 0)
-            down = int(s.get("bytes_down", 0) or 0)
-            prev = _ACTIVE_LAST.get(sid)
-            if prev:
-                dt = max(now - prev[0], 0.001)
-                up_bps = max(0, int((up - prev[1]) / dt))
-                down_bps = max(0, int((down - prev[2]) / dt))
-            else:
-                up_bps = 0
-                down_bps = 0
-            _ACTIVE_LAST[sid] = (now, up, down)
+            _ACTIVE_LAST[sid] = (now, _share_up, _share_down)
             link = _wlink
             limit = int(link.get("limit_bytes", 0) or 0) if link else 0
             used = int(link.get("used_bytes", 0) or 0) if link else 0
-            flushed = int(s.get("bytes_flushed", 0) or 0)
-            web_stats = _TELEMT_WEB_STATS.get(_wuid) or {}
-            web_total_bps = int(web_stats.get("total_bps") or 0)
             web_fallback = bool(_TELEMT_WEB_FALLBACK.get("active"))
             web_in_up = int(_TELEMT_WEB_FALLBACK.get("runtime_up") or 0) if web_fallback else 0
             web_in_down = int(_TELEMT_WEB_FALLBACK.get("runtime_down") or 0) if web_fallback else 0
             web_in_up_bps = int(_TELEMT_WEB_FALLBACK.get("runtime_up_bps") or 0) if web_fallback else 0
             web_in_down_bps = int(_TELEMT_WEB_FALLBACK.get("runtime_down_bps") or 0) if web_fallback else 0
+            _started = ""
+            if not _web_count_only:
+                _age_ms = s.get("age_ms")
+                if _age_ms is not None:
+                    try:
+                        _age_ms = int(_age_ms)
+                    except (TypeError, ValueError):
+                        _age_ms = None
+                    if _age_ms is not None:
+                        _started = _WEB_SESSION_STARTED.get(sid) or ""
+                        if not _started:
+                            _started = (datetime.now(UTC) - timedelta(milliseconds=_age_ms)).isoformat()
+                            _WEB_SESSION_STARTED[sid] = _started
             owner = (link.get("owner_user_id") or "") if link else ""
             out.append({
                 "conn_id": sid,
@@ -10371,11 +11700,11 @@ def active_sessions_snapshot():
                 "outbound_proxy": (link.get("outbound_proxy", "") if link else ""),
                 "outbound_mode": link.get("outbound_mode", "auto") if link else "",
                 "proxy_line_id": link.get("proxy_line_id") if link else None,
-                "bytes_up": up,
-                "bytes_down": down,
-                "up_bps": up_bps,
-                "down_bps": down_bps,
-                "started_at": s.get("started_at", ""),
+                "bytes_up": _share_up,
+                "bytes_down": _share_down,
+                "up_bps": _share_up_bps,
+                "down_bps": _share_down_bps,
+                "started_at": _started,
                 "client_ip": web_ip,
                 "destination": s.get("destination", ""),
                 "dest_host": s.get("dest_host", ""),
@@ -10385,17 +11714,25 @@ def active_sessions_snapshot():
                 "used_bytes": used,
                 "link_used_bytes": used,
                 "unflushed_bytes": 0,
-                "total_bps": web_total_bps,
-                "bytes_flushed": flushed,
-                "aggregate_count_only": bool(str(s.get("id", "")).startswith("aggregate-")),
-                "web_fallback": web_fallback,
+                "total_bps": _share_up_bps + _share_down_bps,
+                "bytes_flushed": 0,
+                "aggregate_count_only": _web_count_only,
+                "web_fallback": _web_use_fallback,
                 "web_inbound_bytes_up": web_in_up,
                 "web_inbound_bytes_down": web_in_down,
                 "web_inbound_up_bps": web_in_up_bps,
                 "web_inbound_down_bps": web_in_down_bps,
+                "web_cache_age_s": _cache_age_s,
+                "web_cache_error": _cache_error,
+                "web_cache_stale": _cache_stale,
                 "max_connections": int(link.get("max_connections", 0) or 0) if link else 0,
-                "link_sessions": _link_session_count(_wuid) + _proxy_session_count(_wuid),
+                "link_sessions": 0,
             })
+    _snapshot_link_counts = {}
+    for _row in out:
+        _snapshot_link_counts[str(_row.get("uid") or "")] = _snapshot_link_counts.get(str(_row.get("uid") or ""), 0) + 1
+    for _row in out:
+        _row["link_sessions"] = _snapshot_link_counts.get(str(_row.get("uid") or ""), 0)
     try:
         closed_fn = _tg_fn("take_closed_proxy_sessions")
         closed_rows = closed_fn() if closed_fn is not None else []
@@ -10411,13 +11748,23 @@ def active_sessions_snapshot():
         _observe_session_event({"conn_id": csid, "uid": cuid, "client_ip": _normalize_client_ip(crow.get("client_ip") or ""), "inbound_tag": "socks5-in" if cproto == "socks5" else ("http-proxy-in" if cproto == "http-proxy" else "mtproxy-in"), "transport": cproto, "started_at": crow.get("started_at") or ""})
         _observe_session_end(csid, int(crow.get("bytes_up") or 0), int(crow.get("bytes_down") or 0))
         _ACTIVE_LAST.pop(csid, None)
+    _aggregate_uids = {}
     for row in out:
         if row.get("aggregate_count_only"):
+            _aggregate_uids[str(row.get("uid") or "")] = int(_aggregate_uids.get(str(row.get("uid") or ""), 0)) + 1
             continue
         _observe_session_event(row)
+    for _agg_uid, _agg_count in _aggregate_uids.items():
+        _observe_session_event({"conn_id": "proxy:web:aggregate:" + _agg_uid, "uid": _agg_uid, "client_ip": "", "inbound_tag": "webproxy-aggregate:" + str(_agg_count), "transport": "webproxy", "started_at": ""})
+    for _seen_key in list(_SESSION_EVENT_SEEN):
+        if _seen_key[0].startswith("proxy:web:aggregate:"):
+            _seen_uid = _seen_key[0][len("proxy:web:aggregate:"):]
+            if _seen_uid not in _aggregate_uids:
+                _observe_session_end(_seen_key[0])
     for dead in list(_ACTIVE_LAST):
         if dead not in live:
             _last = _ACTIVE_LAST.pop(dead, None)
+            _WEB_SESSION_STARTED.pop(dead, None)
             _last_up = int(_last[1]) if _last and len(_last) > 1 else 0
             _last_down = int(_last[2]) if _last and len(_last) > 2 else 0
             _observe_session_end(dead, _last_up, _last_down)
@@ -10449,7 +11796,8 @@ def _aggregate_active_users(rows):
             group["bytes_down"] = 0
             group["up_bps"] = 0
             group["down_bps"] = 0
-            group["used_bytes"] = int(row.get("link_used_bytes") or row.get("used_bytes") or 0)
+            group["used_bytes"] = 0
+            group["link_used_bytes"] = int(row.get("link_used_bytes") or row.get("used_bytes") or 0)
             group["bytes_flushed"] = 0
             group["total_bps"] = 0
             group["web_fallback"] = False
@@ -10457,6 +11805,9 @@ def _aggregate_active_users(rows):
             group["web_inbound_bytes_down"] = 0
             group["web_inbound_up_bps"] = 0
             group["web_inbound_down_bps"] = 0
+            group["web_cache_age_s"] = 0
+            group["web_cache_error"] = ""
+            group["web_cache_stale"] = False
             group["aggregate_count_only"] = True
             group["started_at"] = row.get("started_at") or ""
             grouped[key] = group
@@ -10481,7 +11832,9 @@ def _aggregate_active_users(rows):
         group["bytes_down"] += int(row.get("bytes_down") or 0)
         group["up_bps"] += int(row.get("up_bps") or 0)
         group["down_bps"] += int(row.get("down_bps") or 0)
-        group["used_bytes"] += int(row.get("unflushed_bytes") or 0)
+        group["used_bytes"] += int(row.get("bytes_up") or 0) + int(row.get("bytes_down") or 0)
+        if int(row.get("link_used_bytes") or 0) > int(group.get("link_used_bytes") or 0):
+            group["link_used_bytes"] = int(row.get("link_used_bytes") or 0)
         group["bytes_flushed"] += int(row.get("bytes_flushed") or 0)
         group["total_bps"] += int(row.get("total_bps") or 0)
         if row.get("web_fallback"):
@@ -10489,6 +11842,12 @@ def _aggregate_active_users(rows):
         for _wf in ("web_inbound_bytes_up", "web_inbound_bytes_down", "web_inbound_up_bps", "web_inbound_down_bps"):
             if int(row.get(_wf) or 0) > int(group.get(_wf) or 0):
                 group[_wf] = int(row.get(_wf) or 0)
+        if int(row.get("web_cache_age_s") or 0) > int(group.get("web_cache_age_s") or 0):
+            group["web_cache_age_s"] = int(row.get("web_cache_age_s") or 0)
+        if row.get("web_cache_error") and not group.get("web_cache_error"):
+            group["web_cache_error"] = str(row.get("web_cache_error") or "")
+        if row.get("web_cache_stale"):
+            group["web_cache_stale"] = True
         if not row.get("aggregate_count_only"):
             group["aggregate_count_only"] = False
         transport = str(row.get("transport") or "")
@@ -10522,12 +11881,35 @@ def _aggregate_active_users(rows):
                 entry["client_ips"].append(ip)
     for group in grouped.values():
         limit = int(group.get("limit_bytes") or 0)
-        group["quota_remaining"] = (limit - int(group.get("used_bytes") or 0)) if limit > 0 else None
+        group["quota_remaining"] = (limit - int(group.get("link_used_bytes") or 0)) if limit > 0 else None
+        group["device_count"] = len(group.get("client_ips") or [])
     return [grouped[key] for key in order]
+
+
+def _mtproto_unavailable_on_host():
+    if not _is_single_port_host():
+        return False
+    for link in LINKS.values():
+        if (link.get("protocol") or "") == "mtproto" and link.get("active"):
+            return True
+    return False
 
 
 def active_users_snapshot():
     return _aggregate_active_users(active_sessions_snapshot())
+
+
+def _live_session_counts():
+    _rows = active_sessions_snapshot()
+    _per_uid = {}
+    _per_owner = {}
+    for _row in _rows:
+        _uid = str(_row.get("uid") or "")
+        _per_uid[_uid] = _per_uid.get(_uid, 0) + 1
+        _owner = str(_row.get("owner_user_id") or "")
+        if _owner:
+            _per_owner[_owner] = _per_owner.get(_owner, 0) + 1
+    return {"rows": _rows, "per_uid": _per_uid, "per_owner": _per_owner, "total": len(_rows), "devices": len({(str(_row.get("uid") or ""), _normalize_client_ip(_row.get("client_ip") or "")) for _row in _rows if str(_row.get("client_ip") or "").strip()})}
 
 
 @app.get("/api/active-users")
@@ -10539,8 +11921,9 @@ async def list_active_users(_=Depends(require_auth)):
     sessions = active_users_snapshot()
     raw_session_count = sum(s.get("session_count", 1) for s in sessions)
     await _flush_session_events()
-    session_stats = await session_event_stats(raw_session_count)
-    return {"sessions": sessions, "total": len(sessions), "total_up_bps": sum(s["up_bps"] for s in sessions), "total_down_bps": sum(s["down_bps"] for s in sessions), "aggregated": True, "raw_session_count": raw_session_count, "session_stats": session_stats}
+    _devices = sum(int(s.get("device_count") or 0) for s in sessions)
+    session_stats = await session_event_stats(raw_session_count, devices=_devices, cards=len(sessions))
+    return {"sessions": sessions, "total": len(sessions), "total_up_bps": sum(s["up_bps"] for s in sessions), "total_down_bps": sum(s["down_bps"] for s in sessions), "aggregated": True, "raw_session_count": raw_session_count, "devices": _devices, "connections": raw_session_count, "cards": len(sessions), "session_stats": session_stats, "mtproto_unavailable": _mtproto_unavailable_on_host()}
 
 
 @app.get("/api/active-users/{group_id:path}/details")
@@ -10557,7 +11940,19 @@ async def active_user_details(group_id: str, _=Depends(require_auth)):
 async def export_links(_=Depends(require_auth)):
     async with LINKS_LOCK:
         links = list(LINKS.values())
-    return JSONResponse(content=links)
+    clean_links = []
+    for link in links:
+        item = dict(link)
+        item["ss_psk"] = ""
+        item["ss_psk_set"] = bool(link.get("ss_psk"))
+        item["proxy_password"] = ""
+        item["proxy_password_set"] = bool(link.get("proxy_password"))
+        item["webproxy_secret_enc"] = ""
+        item["webproxy_secret_set"] = bool(link.get("webproxy_secret_enc"))
+        item["outbound_proxy_pass"] = ""
+        item["outbound_proxy_pass_set"] = bool(link.get("outbound_proxy_pass"))
+        clean_links.append(item)
+    return JSONResponse(content=clean_links)
 
 
 @app.post("/api/import-links")
@@ -10795,6 +12190,8 @@ async def import_links(request: Request, _=Depends(require_auth)):
             new_link["port_check_detail"] = _import_port_detail
             new_link["port_checked_at"] = datetime.now(UTC).isoformat()
         imported += 1
+    if imported:
+        _reconcile_stats_total()
     return {"ok": True, "imported": imported, "failed": failed, "errors": errors}
 
 
@@ -10805,6 +12202,7 @@ async def batch_links(request: Request, _=Depends(require_auth)):
     action = body.get("action", "")
     touched = []
     removed = []
+    reset = []
     async with LINKS_LOCK:
         for uid in uids:
             link = LINKS.get(uid)
@@ -10826,6 +12224,7 @@ async def batch_links(request: Request, _=Depends(require_auth)):
             elif action == "reset_usage":
                 await db_execute("UPDATE links SET used_bytes=0 WHERE uid=?", "UPDATE links SET used_bytes=0 WHERE uid=$1", (uid,))
                 link["used_bytes"] = 0
+                reset.append(uid)
             elif action == "delete":
                 if is_default_inbound(uid):
                     continue
@@ -10842,6 +12241,12 @@ async def batch_links(request: Request, _=Depends(require_auth)):
             await _telemt_remove_mtproto(uid)
     if removed and any(p == "webproxy" for _u, p in removed):
         await _telemt_sync_root_vhost()
+    for uid in reset:
+        await _delete_link_daily_history(uid)
+    for uid, proto in removed:
+        await _delete_link_daily_history(uid)
+    if reset or removed:
+        _reconcile_stats_total()
     return {"ok": True}
 
 
@@ -10883,7 +12288,6 @@ async def regenerate_uuid(uid: str, _=Depends(require_auth)):
 @app.patch("/api/links/{uid}")
 async def toggle_link(uid: str, request: Request, _=Depends(require_auth)):
     body = await request.json()
-    logger.info(f"PATCH /api/links/{uid} body={json.dumps(body)}")
 
     async with LINKS_LOCK:
         link = LINKS.get(uid)
@@ -10996,13 +12400,15 @@ async def toggle_link(uid: str, request: Request, _=Depends(require_auth)):
     if "webproxy_token" in body:
         _patch_token = str(body.get("webproxy_token") or "").strip().lower()
         if _patch_token and not _webproxy_valid_token(_patch_token):
-            raise HTTPException(status_code=400, detail="WEB proxy token must be 12 hex characters")
+            raise HTTPException(status_code=400, detail="WEB proxy token must be 12 or 24 hex characters")
         if _patch_token:
             _patch_token_conflict = _webproxy_token_conflict(_patch_token, exclude_uid=link.get("uid", ""))
             if _patch_token_conflict is not None:
                 raise HTTPException(status_code=400, detail="WEB proxy token " + _patch_token + " is already used by inbound '" + str(_patch_token_conflict.get("label", "")) + "' (" + str(_patch_token_conflict.get("uid", "")) + "). Each WEB proxy inbound needs its own token.")
         body["webproxy_token"] = _patch_token
     _patch_proto = body.get("protocol") or link.get("protocol", "")
+    if _patch_proto in WS_PROTOCOLS or _patch_proto.startswith("xhttp-"):
+        body["port"] = _test_public_address(request)[3]
     _patch_port_parsed = _parse_proxy_port(body.get("port"), _patch_proto) if "port" in body and _patch_proto in PROXY_PROTOCOLS else (_parse_int_value(body.get("port"), "port", 0, 0, 65535) if "port" in body else None)
     _patch_port = _patch_port_parsed if "port" in body else link.get("port")
     _patch_active = body.get("active", link.get("active"))
@@ -11122,7 +12528,8 @@ async def toggle_link(uid: str, request: Request, _=Depends(require_auth)):
             return {"ok": True}
         return {"ok": True, "message": "no changes"}
 
-    logger.info(f"Applying updates to {uid}: {updates}")
+    _secret_update_keys = {"proxy_password", "ss_psk", "webproxy_secret_enc", "outbound_proxy_pass"}
+    logger.info("Applying updates to " + uid + ": " + ",".join(sorted(str(k) for k in updates.keys() if str(k) not in _secret_update_keys)) + (" (secret fields changed)" if any(str(k) in _secret_update_keys for k in updates.keys()) else ""))
 
     previous = dict(link)
     async with LINKS_LOCK:
@@ -11153,6 +12560,9 @@ async def toggle_link(uid: str, request: Request, _=Depends(require_auth)):
         if norm_refreshed is not None:
             async with LINKS_LOCK:
                 LINKS[uid] = norm_refreshed
+    if updates.get("used_bytes") == 0:
+        await _delete_link_daily_history(uid)
+        _reconcile_stats_total()
 
     _patch_post_warnings = []
     _refreshed_link = LINKS.get(uid)
@@ -11230,6 +12640,7 @@ async def toggle_link(uid: str, request: Request, _=Depends(require_auth)):
     if _patch_proto_now == "mtproto" and (("mtproto_domain" in body) or ("mtproto_variant" in body)):
         try:
             _patch_mtproto_tls_warning = await _mtproto_verify_live_tls(LINKS.get(uid) or {})
+            (LINKS.get(uid) or {})["mtproto_tls_warning"] = _patch_mtproto_tls_warning
         except Exception as _exc:
             logger.warning("toggle post-commit mtproto tls verify failed for " + uid + ": " + str(_exc))
             _patch_post_warnings.append("mtproto tls verify failed: " + str(_exc))
@@ -11274,6 +12685,8 @@ async def delete_link(uid: str, _=Depends(require_auth)):
             pass
     elif (link or {}).get("protocol") == "mtproto":
         await _telemt_remove_mtproto(uid)
+    await _delete_link_daily_history(uid)
+    _reconcile_stats_total()
     await _tcp_proxy_release(uid, "inbound deleted")
     await close_connections_for_link(uid)
     log_event("Inbound", f"Deleted inbound {uid}")
@@ -11772,6 +13185,11 @@ async def doh_ping(_=Depends(require_auth)):
     probe = base64.urlsafe_b64encode(_doh_probe_query()).rstrip(b"=").decode("ascii")
     for url in DOH_UPSTREAMS:
         start = time.time()
+        upstream_host = urlparse(url).hostname or ""
+        upstream_ok, _upstream_ips = await validate_tunnel_target(upstream_host)
+        if not upstream_ok:
+            results[url] = {"latency_ms": None, "status": "rejected"}
+            continue
         try:
             async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
                 resp = await client.get(url + "?dns=" + probe, headers={"Accept": "application/dns-message"})
@@ -11798,6 +13216,9 @@ async def save_doh_upstreams(request: Request, _=Depends(require_auth)):
         if not isinstance(u, str) or not validate_doh_url(u):
             raise HTTPException(status_code=400, detail="Invalid DoH upstream URL: " + str(u))
         item = u.strip()
+        upstream_ok, _upstream_ips = await validate_tunnel_target(urlparse(item).hostname or "")
+        if not upstream_ok:
+            raise HTTPException(status_code=400, detail="DoH upstream must resolve to a public IP: " + item)
         if item not in cleaned:
             cleaned.append(item)
     DOH_UPSTREAMS = cleaned
@@ -11833,6 +13254,9 @@ async def add_doh_upstream(request: Request, _=Depends(require_auth)):
     url = str(body.get("url") or "").strip()
     if not validate_doh_url(url):
         raise HTTPException(status_code=400, detail="Invalid DoH upstream URL: " + url)
+    upstream_ok, _upstream_ips = await validate_tunnel_target(urlparse(url).hostname or "")
+    if not upstream_ok:
+        raise HTTPException(status_code=400, detail="DoH upstream must resolve to a public IP: " + url)
     global DOH_UPSTREAMS
     if url in DOH_UPSTREAMS:
         return {"ok": True, "added": False, "upstreams": DOH_UPSTREAMS}
@@ -11892,6 +13316,10 @@ async def doh_handler(request: Request):
 
     async def query_upstream(upstream):
         try:
+            upstream_host = urlparse(upstream).hostname or ""
+            ok, _upstream_ips = await validate_tunnel_target(upstream_host)
+            if not ok:
+                return None
             async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
                 resp = await client.post(
                     upstream,
@@ -11899,7 +13327,10 @@ async def doh_handler(request: Request):
                     headers={"Content-Type": "application/dns-message", "Accept": "application/dns-message"}
                 )
                 if resp.status_code == 200:
-                    return resp.content
+                    body = resp.content
+                    if len(body) > 4096 or not _doh_validate_response(dns_raw, body):
+                        return None
+                    return body
         except Exception:
             pass
         return None
@@ -12133,14 +13564,41 @@ async def delete_sub(sub_id: str, _=Depends(require_auth)):
     return {"ok": True}
 
 @app.get("/sub-group/{uuid_key}")
+@limiter.limit("5/minute")
 async def sub_group_subscription(uuid_key: str, request: Request):
+    return await _sub_group_response(uuid_key, request, None)
+
+
+@app.post("/sub-group/{uuid_key}")
+@limiter.limit("5/minute")
+async def sub_group_subscription_post(uuid_key: str, request: Request):
+    pw = ""
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            pw = str(body.get("password") or body.get("pw") or "")
+    except Exception:
+        pw = ""
+    if not pw:
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            pw = auth.split(" ", 1)[1].strip()
+    return await _sub_group_response(uuid_key, request, pw)
+
+
+async def _sub_group_response(uuid_key, request, pw):
     async with SUBS_LOCK:
         sub = next((s for s in SUBS.values() if s.get("uuid_key") == uuid_key), None)
     if not sub:
         raise HTTPException(status_code=404, detail="not found")
-    pw = request.query_params.get("pw", "")
+    if pw is None:
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            pw = auth.split(" ", 1)[1].strip()
+        else:
+            pw = ""
     if sub.get("password_hash"):
-        if not pw or not bcrypt.checkpw(pw.encode(), sub["password_hash"].encode()):
+        if not pw or not verify_password(pw, sub["password_hash"]):
             raise HTTPException(status_code=403, detail="wrong password")
     host = get_domain(request)
     lines = []
@@ -12148,7 +13606,12 @@ async def sub_group_subscription(uuid_key: str, request: Request):
         async with LINKS_LOCK:
             link = LINKS.get(lid)
         if link and link["active"]:
-            lines.append(generate_protocol_link(lid, remark=link["label"], extra=link, server_domain=host))
+            _expires = parse_expires_at(link.get("expires_at"))
+            if _expires and _expires < datetime.now(UTC):
+                continue
+            _line = generate_protocol_link(lid, remark=link["label"], extra=link, server_domain=host)
+            if _line:
+                lines.append(_line)
     content = base64.b64encode("\n".join(lines).encode()).decode()
     return Response(content=content, media_type="text/plain")
 
@@ -12846,6 +14309,19 @@ def _proxy_singbox_response(link, domain):
     raise HTTPException(status_code=422, detail="Sing-box has no native MTProto or WEB proxy type, use the tg:// link from the panel or subscription")
 
 
+def _unique_proxy_name(name, used_names):
+    base = str(name or "")
+    if base not in used_names:
+        used_names.add(base)
+        return base
+    suffix = 2
+    while base + " (" + str(suffix) + ")" in used_names:
+        suffix += 1
+    candidate = base + " (" + str(suffix) + ")"
+    used_names.add(candidate)
+    return candidate
+
+
 @app.get("/sub/{uid}/clash")
 async def clash_subscription(uid: str, request: Request):
     async with LINKS_LOCK:
@@ -12853,6 +14329,10 @@ async def clash_subscription(uid: str, request: Request):
         if not link or not link["active"]:
             raise HTTPException(status_code=404, detail="link not found or disabled")
         link = dict(link)
+
+    expires = parse_expires_at(link.get("expires_at"))
+    if expires and expires < datetime.now(UTC):
+        raise HTTPException(status_code=403, detail="link expired")
 
     domain = get_domain(request)
     if (link.get("protocol") or "") in PROXY_PROTOCOLS:
@@ -12895,6 +14375,9 @@ async def clash_subscription(uid: str, request: Request):
         if '/' in entry["address"]:
             entry["address"] = entry["address"].split('/')[0]
 
+    if not address_entries:
+        address_entries = [{"address": domain, "flag": "", "name": "", "sort_number": 0}]
+
     naming_mode = link.get("naming_mode", "default")
     tfo = link.get("tfo", False)
     ech_enabled, ech_sni, ech_doh = resolve_ech_for_link(link)
@@ -12926,6 +14409,7 @@ async def clash_subscription(uid: str, request: Request):
     flag_emoji_link = code_to_flag(link.get("flag", ""))
 
     proxies = []
+    _used_proxy_names = {"🚀 Select", "♻️ Auto"}
     for i, entry in enumerate(address_entries):
         addr = entry["address"]
         flag_code = entry.get("flag", "")
@@ -12952,10 +14436,11 @@ async def clash_subscription(uid: str, request: Request):
                     name = f"{addr_flag_emoji} {name}"
                 elif flag_emoji_link:
                     name = f"{flag_emoji_link} {name}"
+        name = _unique_proxy_name(name, _used_proxy_names)
 
         path = get_effective_path(link).replace("{uid}", uid)
         if random_path:
-            path = "/" + secrets.token_hex(4) + path
+            path = "/" + _random_path_prefix(uid) + path
 
         proxy = {
             "name": name,
@@ -13024,7 +14509,7 @@ async def clash_subscription(uid: str, request: Request):
             proxy["cipher"] = ss_client_method(link.get("ss_method", "2022-blake3-aes-256-gcm"))
             proxy["password"] = ss_password_for_client(link, proxy["cipher"])
             proxy["plugin"] = "v2ray-plugin"
-            proxy["plugin-opts"] = {"mode": "websocket", "host": link.get("custom_host") or domain, "path": path, "tls": True, "mux": 0}
+            proxy["plugin-opts"] = {"mode": "websocket", "host": link.get("custom_host") or domain, "path": path, "tls": True, "mux": False}
             proxy.pop("uuid", None)
             proxy.pop("packet-encoding", None)
             proxy.pop("ws-opts", None)
@@ -13123,6 +14608,10 @@ async def singbox_subscription(uid: str, request: Request):
             raise HTTPException(status_code=404, detail="link not found or disabled")
         link = dict(link)
 
+    expires = parse_expires_at(link.get("expires_at"))
+    if expires and expires < datetime.now(UTC):
+        raise HTTPException(status_code=403, detail="link expired")
+
     domain = get_domain(request)
     if (link.get("protocol") or "") in PROXY_PROTOCOLS:
         return _proxy_singbox_response(link, domain)
@@ -13166,6 +14655,9 @@ async def singbox_subscription(uid: str, request: Request):
         if '/' in entry["address"]:
             entry["address"] = entry["address"].split('/')[0]
 
+    if not address_entries:
+        address_entries = [{"address": domain, "flag": "", "name": "", "sort_number": 0}]
+
     naming_mode = link.get("naming_mode", "default")
     tfo = link.get("tfo", False)
     ech_enabled, ech_sni, ech_doh = resolve_ech_for_link(link)
@@ -13195,6 +14687,7 @@ async def singbox_subscription(uid: str, request: Request):
         network_type = "ws"
 
     outbounds = []
+    _used_proxy_tags = {"🚀 Select", "♻️ Auto", "direct"}
     for i, entry in enumerate(address_entries):
         addr = entry["address"]
         if naming_mode == "short":
@@ -13207,10 +14700,11 @@ async def singbox_subscription(uid: str, request: Request):
                 name = entry["name"]
             else:
                 name = f"SulgX-{link['label']}-Server{i+1}"
+        name = _unique_proxy_name(name, _used_proxy_tags)
 
         path = get_effective_path(link).replace("{uid}", uid)
         if random_path:
-            path = "/" + secrets.token_hex(4) + path
+            path = "/" + _random_path_prefix(uid) + path
 
         proxy = {
             "type": "vless",
@@ -13559,10 +15053,9 @@ async def scanner_ws(websocket: WebSocket):
     if STEALTH_MODE:
         await websocket.close(code=1008, reason="disabled")
         return
-    token = websocket.query_params.get("token", "")
-    if not token:
-        cookie_name = await get_session_cookie_name()
-        token = websocket.cookies.get(cookie_name, "")
+    token = ""
+    cookie_name = await get_session_cookie_name()
+    token = websocket.cookies.get(cookie_name, "")
     if not token:
         for fallback_name in SESSION_COOKIE_NAMES:
             if fallback_name != cookie_name:
@@ -13913,10 +15406,16 @@ def ss_build_request_classic(psk, method, address, port, payload):
 def _test_public_address(request):
     domain = get_domain(request)
     domain_source = get_domain_source(request)
-    fwd_proto = (request.headers.get("x-forwarded-proto", "") or request.url.scheme or "http").split(",")[0].strip().lower()
+    trusted_peer = _is_trusted_proto_peer(request)
+    if trusted_peer:
+        fwd_proto = (request.headers.get("x-forwarded-proto", "") or request.url.scheme or "http").split(",")[0].strip().lower()
+    else:
+        fwd_proto = (request.url.scheme or "http").split(",")[0].strip().lower()
     tls = fwd_proto == "https"
-    host_raw = (request.headers.get("x-forwarded-host", "") or request.headers.get("host", "")).split(",")[0].strip()
-    host_port = None
+    host_raw = ""
+    if trusted_peer:
+        host_raw = (request.headers.get("x-forwarded-host", "") or request.headers.get("host", "")).split(",")[0].strip()
+    host_port = request.url.port
     if host_raw:
         tail = host_raw.rsplit(":", 1)
         if len(tail) == 2 and tail[1].isdigit():
@@ -13991,13 +15490,21 @@ async def _ech_ping_one(entry):
     doh = str(entry.get("doh") or "").strip()
     if not sni or not _valid_host_name(sni):
         return result
+    sni_ok, _sni_ips = await validate_tunnel_target(sni)
+    if not sni_ok:
+        return result
     if doh and not validate_ech_config_url(doh):
         return result
+    if doh:
+        doh_host = urlparse(doh).hostname or ""
+        doh_ok, _doh_ips = await validate_tunnel_target(doh_host)
+        if not doh_ok:
+            return result
     started = time.monotonic()
     if doh.startswith("https://"):
         try:
             query = base64.urlsafe_b64encode(_ech_doh_query_bytes(sni)).decode().rstrip("=")
-            async with httpx.AsyncClient(timeout=ECH_PING_TIMEOUT, follow_redirects=True, trust_env=False) as client:
+            async with httpx.AsyncClient(timeout=ECH_PING_TIMEOUT, follow_redirects=False, trust_env=False) as client:
                 response = await client.get(doh, params={"dns": query}, headers={"Accept": "application/dns-message"})
             if response.status_code == 200 and response.content:
                 result["ms"] = int((time.monotonic() - started) * 1000)
@@ -14012,7 +15519,7 @@ async def _ech_ping_one(entry):
             pass
     started = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=ECH_PING_TIMEOUT, follow_redirects=True, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=ECH_PING_TIMEOUT, follow_redirects=False, trust_env=False) as client:
             response = await client.head("https://" + sni + "/", headers={"User-Agent": "SulgX-ECH-Ping"})
         if response.status_code < 500:
             result["ms"] = int((time.monotonic() - started) * 1000)
@@ -14520,6 +16027,12 @@ async def notify_telegram_event(event: str, label: str, uid: str):
     lang_row = await db_fetchone("SELECT value FROM settings WHERE key='telegram_lang'", "SELECT value FROM settings WHERE key='telegram_lang'")
     if lang_row and lang_row["value"] == 'fa':
         lang = 'fa'
+    try:
+        per_chat_row = await db_fetchone("SELECT value FROM settings WHERE key = ?", "SELECT value FROM settings WHERE key = $1", ("tg_lang_" + str(chat_row["value"]),))
+    except Exception:
+        per_chat_row = None
+    if per_chat_row and per_chat_row["value"] in ("en", "fa"):
+        lang = per_chat_row["value"]
 
     tmpl_row = await db_fetchone(
     "SELECT value FROM settings WHERE key = ?",
@@ -14535,14 +16048,22 @@ async def notify_telegram_event(event: str, label: str, uid: str):
     else:
         default_msg = f"Event: {event} for {label}"
     msg = templates.get(event, default_msg)
-    msg = msg.replace("{label}", label).replace("{uid}", uid)
+    msg = msg.replace("{label}", html.escape(str(label))).replace("{uid}", html.escape(str(uid)))
     prefix = f"/{PANEL_PREFIX}" if PANEL_PREFIX else ""
     panel_url = f"https://{get_domain()}{prefix}/panel"
     msg += f'\n\n<a href="{panel_url}">Open SulgX Panel</a>'
     url = f"https://api.telegram.org/bot{token_row['value']}/sendMessage"
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            await client.post(url, json={"chat_id": chat_row["value"], "text": msg, "parse_mode": "HTML"})
+            resp = await client.post(url, json={"chat_id": chat_row["value"], "text": msg, "parse_mode": "HTML"})
+            ok = False
+            try:
+                ok = bool(resp.json().get("ok"))
+            except Exception:
+                ok = False
+            if not ok:
+                plain_msg = msg.replace(f'\n\n<a href="{panel_url}">Open SulgX Panel</a>', "") + "\n\nOpen SulgX Panel: " + panel_url
+                await client.post(url, json={"chat_id": chat_row["value"], "text": plain_msg})
     except Exception: pass
 
 async def ws_to_tcp(websocket, writer, conn_id, link_uid, gate=None):
@@ -14573,6 +16094,7 @@ async def ws_to_tcp(websocket, writer, conn_id, link_uid, gate=None):
                 if conn_id in connections:
                     connections[conn_id]["bytes"] += size
                     connections[conn_id]["bytes_up"] = connections[conn_id].get("bytes_up", 0) + size
+                    connections[conn_id]["last_active"] = time.time()
             local_now = datetime.now(UTC) + timedelta(hours=TIMEZONE_OFFSET)
             hour = local_now.strftime("%Y-%m-%d %H:00")
             day = local_now.strftime("%Y-%m-%d")
@@ -14617,6 +16139,7 @@ async def tcp_to_ws(websocket, reader, conn_id, link_uid, gate=None):
                 if conn_id in connections:
                     connections[conn_id]["bytes"] += size
                     connections[conn_id]["bytes_down"] = connections[conn_id].get("bytes_down", 0) + size
+                    connections[conn_id]["last_active"] = time.time()
             local_now = datetime.now(UTC) + timedelta(hours=TIMEZONE_OFFSET)
             hour = local_now.strftime("%Y-%m-%d %H:00")
             day = local_now.strftime("%Y-%m-%d")
@@ -14791,6 +16314,9 @@ async def udp_relay(websocket, udp_sock, conn_id, uid):
                     await websocket.close(code=1008, reason="quota exceeded")
                     return
                 await account_traffic(uid, len(datagram), "up")
+                async with connections_lock:
+                    if conn_id in connections:
+                        connections[conn_id]["last_active"] = time.time()
                 try:
                     await asyncio.get_event_loop().sock_sendall(udp_sock, datagram)
                 except Exception:
@@ -14810,6 +16336,9 @@ async def udp_from_socket(websocket, udp_sock, conn_id, uid):
                 await websocket.close(code=1008, reason="quota exceeded")
                 break
             await account_traffic(uid, len(data), "down")
+            async with connections_lock:
+                if conn_id in connections:
+                    connections[conn_id]["last_active"] = time.time()
             try:
                 payload = (b"\x00\x00" + data) if first else data
                 first = False
@@ -15049,6 +16578,8 @@ async def websocket_tunnel(websocket: WebSocket, uuid: str, route: str = "ws-in"
             if initial_payload:
                 writer.write(initial_payload)
                 await writer.drain()
+                stats["total_bytes"] += len(initial_payload)
+                stats["upload_bytes"] += len(initial_payload)
                 async with connections_lock:
                     if conn_id in connections:
                         connections[conn_id]["bytes"] = connections[conn_id].get("bytes", 0) + len(initial_payload)
@@ -15145,7 +16676,7 @@ def _new_xhttp_session(uuid, ip, transport, tcp_open=False, writer=None, reader=
     connections[conn_id] = {
         "uuid": uuid, "ip": ip,
         "connected_at": datetime.now(UTC).isoformat(),
-        "bytes": 0, "bytes_up": 0, "bytes_down": 0, "transport": transport, "inbound_tag": transport
+        "bytes": 0, "bytes_up": 0, "bytes_down": 0, "last_active": time.time(), "transport": transport, "inbound_tag": transport
     }
     return {
         "uuid": uuid,
@@ -15276,6 +16807,9 @@ async def xhttp_packet_up(session_id: str, seq: int, request: Request):
             if not await gate.add(len(payload)):
                 await _teardown_xhttp(session_id)
                 raise HTTPException(status_code=403, detail="quota exceeded")
+            if not await gate.flush():
+                await _teardown_xhttp(session_id)
+                raise HTTPException(status_code=403, detail="quota exceeded")
         sess["quota_gate"] = gate
 
         try:
@@ -15309,12 +16843,15 @@ async def xhttp_packet_up(session_id: str, seq: int, request: Request):
             raise HTTPException(status_code=502, detail=str(e))
     else:
         gate = sess.get("quota_gate")
-        if gate and not await gate.add(len(body)):
-            await _teardown_xhttp(session_id)
-            raise HTTPException(status_code=403, detail="quota exceeded")
         seq_lock = sess["seq_lock"]
         async with seq_lock:
             if seq == sess["next_seq"]:
+                if gate and not await gate.add(len(body)):
+                    await _teardown_xhttp(session_id)
+                    raise HTTPException(status_code=403, detail="quota exceeded")
+                if gate and not await gate.flush():
+                    await _teardown_xhttp(session_id)
+                    raise HTTPException(status_code=403, detail="quota exceeded")
                 stats["total_bytes"] += len(body)
                 stats["upload_bytes"] += len(body)
                 sess["writer"].write(body)
@@ -15323,6 +16860,12 @@ async def xhttp_packet_up(session_id: str, seq: int, request: Request):
                 sess["next_seq"] += 1
                 while sess["next_seq"] in sess["seq_buf"]:
                     pending = sess["seq_buf"].pop(sess["next_seq"])
+                    if gate and not await gate.add(len(pending)):
+                        await _teardown_xhttp(session_id)
+                        raise HTTPException(status_code=403, detail="quota exceeded")
+                    if gate and not await gate.flush():
+                        await _teardown_xhttp(session_id)
+                        raise HTTPException(status_code=403, detail="quota exceeded")
                     stats["total_bytes"] += len(pending)
                     stats["upload_bytes"] += len(pending)
                     sess["writer"].write(pending)
@@ -15460,7 +17003,7 @@ async def xhttp_stream_one(base_path: str, request: Request):
             if not link.get("active"):
                 continue
             proto = link.get("protocol", "vless-ws")
-            if proto == "xhttp-stream-one":
+            if proto in ("xhttp-stream-one", "xhttp-auto"):
                 bp = link.get("custom_path") or DEFAULT_XHTTP_PATH
                 if bp.strip("/") == base_path.strip("/"):
                     valid = True
@@ -15498,6 +17041,8 @@ async def xhttp_stream_one(base_path: str, request: Request):
     gate = QuotaGate(user_uuid)
     if payload:
         if not await gate.add(len(payload)):
+            raise HTTPException(status_code=403, detail="quota exceeded")
+        if not await gate.flush():
             raise HTTPException(status_code=403, detail="quota exceeded")
 
     try:
@@ -15573,6 +17118,7 @@ async def _pump_tcp_to_queue(session_id: str, uuid: str, reader: asyncio.StreamR
                 if c:
                     c["bytes"] += len(data)
                     c["bytes_down"] = c.get("bytes_down", 0) + len(data)
+                    c["last_active"] = time.time()
             await down_q.put(data)
     except (asyncio.CancelledError, Exception):
         pass
@@ -19028,7 +20574,7 @@ example.com
           <div class="stat-card" style="padding:12px;"><div class="stat-label"><span data-en="Connected this month" data-fa="متصل‌شده این ماه">Connected this month</span></div><div class="stat-val" id="au-month" style="font-size:1.3rem;">0</div></div>
           <div class="stat-card" style="padding:12px;"><div class="stat-label"><span data-en="Unique users (by IP)" data-fa="کاربران یکتا (بر اساس IP)">Unique users (by IP)</span></div><div class="stat-val" id="au-unique" style="font-size:1.3rem;">0</div></div>
         </div>
-        <div style="font-size:0.8rem;color:var(--text-2);margin-bottom:12px;" data-en="Today and this month count every connection; Unique counts each IP once, all-time." data-fa="امروز و این ماه هر اتصال را می‌شمارند؛ یکتا هر آی‌پی را فقط یک‌بار در همه زمان‌ها می‌شمارد.">Today and this month count every connection; Unique counts each IP once, all-time.</div>
+        <div style="font-size:0.8rem;color:var(--text-2);margin-bottom:12px;" data-en="Devices are distinct (inbound, IP) pairs and headline Online now; Connections counts every live session row; cards group sessions by (inbound, /24 subnet). Today and this month count session starts in panel-local time; Unique counts each IP once over the retained 90 days." data-fa="دستگاه‌ها جفت‌های یکتای (اینباند، IP) هستند و «آنلاین اکنون» همین‌هاست؛ «اتصال‌ها» هر ردیف نشست زنده را می‌شمارد؛ کارت‌ها نشست‌ها را بر اساس (اینباند، زیرشبکه /24) گروه می‌کنند. امروز و این ماه شروع نشست‌ها را به وقت محلی پنل می‌شمارند؛ یکتا هر آی‌پی را فقط یک‌بار در ۹۰ روز نگهداری‌شده می‌شمارد.">Devices are distinct (inbound, IP) pairs and headline Online now; Connections counts every live session row; cards group sessions by (inbound, /24 subnet). Today and this month count session starts in panel-local time; Unique counts each IP once over the retained 90 days.</div>
         <div id="active-users-cards" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;"></div>
       </div>
     </section>
@@ -19893,6 +21439,8 @@ const i18n = {
     totalSpeedWord: 'Total speed (up + down combined):',
     webInboundTotals: 'Inbound total (all WEB users):',
     aggregateCountNote: 'Aggregate count only — no per-session detail',
+    mtprotoNoMuxNote: 'MTProto cannot run on this host — no raw TCP port is published, so MTProto inbounds cannot accept connections here. Use the WEB proxy instead.',
+    webCacheStaleNote: 'WEB session data is stale (last update {s}s ago) — speeds may be out of date.',
     flushedWord: 'flushed',
     confirmReset: 'Reset?',
     copied: 'Copied!',
@@ -20110,6 +21658,8 @@ const i18n = {
     totalSpeedWord: 'سرعت کل (آپلود + دانلود با هم):',
     webInboundTotals: 'مجموع اینباند (همه کاربران WEB):',
     aggregateCountNote: 'فقط شمارش تجمیعی — بدون جزئیات نشست',
+    mtprotoNoMuxNote: 'MTProto روی این هاست کار نمی‌کند — این هاست هیچ پورت TCP خام منتشر نمی‌کند، پس اینباندهای MTProto نمی‌توانند اتصال بپذیرند. به‌جای آن از پروکسی WEB استفاده کنید.',
+    webCacheStaleNote: 'داده‌ی نشست WEB قدیمی است (آخرین به‌روزرسانی {s} ثانیه پیش) — سرعت‌ها ممکن است به‌روز نباشند.',
     flushedWord: 'ثبت‌شده',
     confirmReset: 'بازنشانی شود؟',
     copied: 'کپی شد!',
@@ -20620,7 +22170,7 @@ const detailFa = {
   'Remark must contain only English letters, numbers, and characters: - _ . space': 'نام باید فقط شامل حروف انگلیسی، عدد و کاراکترهای - _ . و فاصله باشد',
   'Fragment must be a range like 1000-2000 or \'tlshello\'': 'فرگمنت باید بازه‌ای مثل 1000-2000 یا «tlshello» باشد',
   'WEB proxy port must be one of 443, 2053, 2083, 2087, 2096, 8443': 'پورت پروکسی WEB باید یکی از 443، 2053، 2083، 2087، 2096، 8443 باشد',
-  'WEB proxy token must be 12 hex characters': 'توکن پروکسی WEB باید ۱۲ کاراکتر هگز باشد',
+  'WEB proxy token must be 12 or 24 hex characters': 'توکن پروکسی WEB باید ۱۲ یا ۲۴ کاراکتر هگز باشد',
   'An inbound with this UUID already exists': 'اینباندی با این UUID از قبل وجود دارد',
   'Link not found': 'لینک یافت نشد',
   'link not found': 'لینک یافت نشد',
@@ -21601,7 +23151,7 @@ async function testEchPing(context) {
   if (btn) { btn.disabled = true; btn.textContent = t("testing"); }
   if (box) box.innerHTML = '<div style="color:var(--text-3);font-size:0.85rem;">' + t("testing") + '</div>';
   try {
-    const res = await fetch("/api/ech/ping", {method: "POST", headers: {"Content-Type": "application/json"}, credentials: "same-origin", body: JSON.stringify({})});
+    const res = await authenticatedFetch("/api/ech/ping", {method: "POST", headers: {"Content-Type": "application/json"}, credentials: "same-origin", body: JSON.stringify({})});
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
     (data.results || []).forEach(function (r) { if (r && r.id) echPingResults[r.id] = r; });
@@ -21752,7 +23302,7 @@ function applyCustomTZ(val) {
     }
 }
 function saveSingleSetting(key, value) {
-    fetch('/api/settings', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({[key]: value}) });
+    authenticatedFetch('/api/settings', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({[key]: value}) });
 }
 function setKeepAliveMode(mode) {
     document.querySelectorAll('#keepalive-mode-group .seg-btn').forEach(b => b.classList.remove('active'));
@@ -21896,6 +23446,10 @@ function setLang(l){
   if (activeLangBtn) activeLangBtn.classList.add('active');
 }
 function safeCall(fn){ try { const r = fn(); if (r && typeof r.catch === 'function') r.catch(e => console.error('init step failed', e)); } catch(e) { console.error('init step failed', e); } }
+window._csrfToken = '';
+async function refreshCsrfToken(){
+  try { const r = await authenticatedFetch('/api/csrf-token'); if (r.ok) { const d = await r.json(); window._csrfToken = d.csrf_token || ''; } } catch(e) {}
+}
 let sessionRefreshTimer = null;
 function startSessionRefreshTimer(){
   if (sessionRefreshTimer) return;
@@ -21909,8 +23463,8 @@ async function maybeRefreshSession(){
     if (!r.ok) { if (r.status === 401) { isAuthenticated = false; stopSSE(); showLogin(); } return; }
     const d = await r.json();
     if (typeof d.expires_in === 'number' && d.expires_in < 900) {
-      const rr = await fetch('/api/refresh', {method:'POST', credentials:'same-origin'});
-      if (rr.ok) console.log('Session refreshed');
+      const rr = await authenticatedFetch('/api/refresh', {method:'POST', credentials:'same-origin'});
+      if (rr.ok) { console.log('Session refreshed'); await refreshCsrfToken(); }
     }
   } catch(e) {}
 }
@@ -22089,7 +23643,11 @@ async function authenticatedFetch(url, options = {}) {
         originalSignal.addEventListener('abort', () => controller.abort());
         options.signal = controller.signal;
     }
-    const response = await fetch(url, options);
+    if (options.method && String(options.method).toUpperCase() !== 'GET' && String(options.method).toUpperCase() !== 'HEAD' && window._csrfToken) options.headers['X-CSRF-Token'] = window._csrfToken;
+    let response = await fetch(url, options);
+    if (response.status === 403 && options.method && String(options.method).toUpperCase() !== 'GET' && String(options.method).toUpperCase() !== 'HEAD') {
+        try { await refreshCsrfToken(); if (window._csrfToken) { options.headers['X-CSRF-Token'] = window._csrfToken; response = await fetch(url, options); } } catch(e) {}
+    }
     if (response.status === 401 && !isInitialChecking) {
         isAuthenticated = false;
         stopSSE();
@@ -22116,6 +23674,7 @@ async function showDashboard(){
     const defLang = $m('set-default-lang')?.value || 'en';
     if (defLang) setLang(defLang);
   }
+  try { await refreshCsrfToken(); } catch(e) {}
   safeCall(initChartsSafe);
   safeCall(loadStats);
   safeCall(loadLinks);
@@ -22207,7 +23766,7 @@ async function doLogin(){
 
 async function doLogout(){
     stopSSE();
-    await fetch('/api/logout',{method:'POST'});
+    await authenticatedFetch('/api/logout',{method:'POST'});
     sessionStorage.setItem('justLoggedOut', '1');
     const prefix = window.panelPrefix ? '/' + window.panelPrefix : '';
     window.location.href = prefix + '/login';
@@ -22432,7 +23991,7 @@ function filterLinks() {
 }
 function numUsed(l){const v=Number(l&&l.used_bytes)||0;return v>0?v:0;}
 function linkDisplayLabel(l){const f=l&&l.flag?codeText(l.flag):'';const lbl=(l&&l.label==='This Server is Free')?t('This Server is Free'):(l&&l.label?l.label:'');return (f?f+' ':'')+lbl;}
-function usageRows(){return usageViewReady?lastVisibleLinks:allLinks;}
+function usageRows(){return allLinks;}
 function usageTotal(rows){return (rows||[]).reduce((s,l)=>s+numUsed(l),0);}
 
 function copyXrayConfig(uid) {
@@ -22686,14 +24245,15 @@ function fmtStarted(s){
   if(isNaN(d.getTime())) return s;
   return d.toLocaleString(lang === 'fa' ? 'fa-IR' : 'en-GB', {year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'});
 }
-function renderActiveUsers(sessions, sessionStats){
+function renderActiveUsers(sessions, sessionStats, extra){
   const box = $m('active-users-cards');
   if(!box) return;
   renderSessionStats(sessionStats);
   const sum = $m('active-users-summary');
-  if(sum) sum.textContent = t('activeCount', {n: (sessions||[]).length});
-  if(!sessions || !sessions.length){ box.innerHTML = '<div style="color:var(--text-2);">' + t('noActiveUsers') + '</div>'; return; }
-  box.innerHTML = sessions.map((s, idx) => {
+  if(sum) sum.textContent = t('activeCount', {n: (sessionStats && sessionStats.devices !== undefined && sessionStats.devices !== null ? sessionStats.devices : (sessions||[]).length)});
+  const mtNote = (extra && extra.mtprotoUnavailable) ? '<div style="color:var(--text-2);font-size:0.85rem;margin-bottom:8px;">' + t('mtprotoNoMuxNote') + '</div>' : '';
+  if(!sessions || !sessions.length){ box.innerHTML = mtNote + '<div style="color:var(--text-2);">' + t('noActiveUsers') + '</div>'; return; }
+  box.innerHTML = mtNote + sessions.map((s, idx) => {
     const dests = s.destinations || [];
     const sessRows = s.sessions || [];
     const ips = s.client_ips || (s.client_ip ? [s.client_ip] : []);
@@ -22709,6 +24269,7 @@ function renderActiveUsers(sessions, sessionStats){
     const idLine = idParts.length ? '<div style="font-size:0.85rem;color:var(--text-2);margin-top:6px;">' + idParts.map(x => esc(x)).join(' · ') + '</div>' : '';
     const totalSpeed = (s.total_bps || 0) > 0 ? '<div style="font-size:0.85rem;">' + t('totalSpeedWord') + ' ' + fmtBps(s.total_bps) + '</div>' : '';
     const inboundTotals = s.web_fallback ? '<div style="font-size:0.85rem;color:var(--text-2);">' + t('webInboundTotals') + ' ↑ ' + fmtB(s.web_inbound_bytes_up || 0) + ' ↓ ' + fmtB(s.web_inbound_bytes_down || 0) + ' · ↑ ' + fmtBps(s.web_inbound_up_bps || 0) + ' ↓ ' + fmtBps(s.web_inbound_down_bps || 0) + '</div>' : '';
+    const staleNote = s.web_cache_stale ? '<div style="font-size:0.85rem;color:var(--text-2);">' + t('webCacheStaleNote', {s: (s.web_cache_age_s || 0)}) + (s.web_cache_error ? ' ' + esc(s.web_cache_error) : '') + '</div>' : '';
     return '<div class="card" style="margin:0;padding:12px;">'
     + '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;"><b>' + esc(s.label || s.uid || '') + '</b><span class="tag tag-vless">' + esc(s.protocol || '') + '</span></div>'
     + '<div style="font-size:0.85rem;font-weight:600;margin-top:8px;">' + t('identityGroup') + '</div>'
@@ -22720,6 +24281,7 @@ function renderActiveUsers(sessions, sessionStats){
     + '<div style="font-size:0.85rem;margin-top:2px;">' + t('totalWord') + ' ↑ <span class="num">' + fmtB(s.bytes_up) + '</span> &nbsp; ↓ ' + fmtB(s.bytes_down) + '</span></div>'
     + '<div style="font-size:0.85rem;">' + (s.limit_bytes > 0 ? t('consumedLine', {used: fmtB(s.used_bytes || 0), limit: fmtB(s.limit_bytes), pct: Math.min(100, Math.round((s.used_bytes || 0) / s.limit_bytes * 100))}) : t('consumedLineNoLimit', {used: fmtB(s.used_bytes || 0)})) + '</div>'
     + inboundTotals
+    + staleNote
     + '<div style="font-size:0.85rem;">' + t('quotaLeft') + ' ' + (s.quota_remaining === null || s.quota_remaining === undefined ? '∞' : '<span class="num">' + fmtB(s.quota_remaining) + '</span>') + '</div>'
     + '<div style="font-size:0.85rem;font-weight:600;margin-top:8px;">' + t('connectionGroup') + '</div>'
     + '<div style="font-size:0.85rem;color:var(--text-2);margin-top:2px;">' + esc(s.subnet || ips.join(', ') || '') + ' · ' + t('sinceWord') + ' ' + esc(fmtStarted(s.started_at || '')) + '</div>'
@@ -22741,7 +24303,7 @@ function renderActiveUsers(sessions, sessionStats){
 function renderSessionStats(stats){
   if(!stats) return;
   const setNum = (id, v) => { const el = $m(id); if(el) el.textContent = String(v === undefined || v === null ? 0 : v); };
-  setNum('au-online', stats.online);
+  setNum('au-online', (stats.devices !== undefined && stats.devices !== null ? stats.devices : stats.online));
   setNum('au-today', stats.today);
   setNum('au-month', stats.month);
   setNum('au-unique', stats.unique_ips);
@@ -22761,7 +24323,7 @@ async function loadActiveUsers(){
     if (box && !box.innerHTML.trim()) box.innerHTML = '<div style="color:var(--text-3);">' + t('loading') + '</div>';
     const r = await authenticatedFetch('/api/active-users');
     const d = await r.json();
-    renderActiveUsers(d.sessions || [], d.session_stats || null);
+    renderActiveUsers(d.sessions || [], d.session_stats || null, {mtprotoUnavailable: !!d.mtproto_unavailable});
     return true;
   }catch(e){ toast(t('Error'), true); return false; }
 }
@@ -24221,7 +25783,7 @@ async function fetchLocationData(){
     });
     if(ips.length===0) return;
     try {
-        const res = await fetch('/api/resolve-flags', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ips})});
+        const res = await authenticatedFetch('/api/resolve-flags', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ips})});
         const data = await res.json();
         const locations = new Map();
         rows.forEach(r => {
@@ -24336,7 +25898,7 @@ async function saveScannerProfile() {
   const ips = window._scannerIps;
   if (!name || !ips) return;
   try {
-    const r = await fetch('/api/ip-profiles/from-scanner', {
+    const r = await authenticatedFetch('/api/ip-profiles/from-scanner', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({name, ips})
@@ -24447,6 +26009,18 @@ async function loadTelegramSettings(){
     if(botLine){
       botLine.textContent = botOk ? (lang==='fa'?'توکن و چت‌آیدی تنظیم شده است.':'Token and chat ID are set.') : (lang==='fa'?'تنظیم نشده — توکن و چت‌آیدی را وارد کن.':'Not configured — add token and chat ID.');
     }
+    if (botOk && botLine) {
+      try {
+        const pr = await authenticatedFetch('/api/telegram-proxy');
+        const pd = await pr.json();
+        const wh = pd.webhook_health || null;
+        if (wh && wh.url) {
+          botLine.textContent += ' ' + (lang === 'fa' ? 'وب‌هوک: ' : 'Webhook: ') + wh.url + (wh.pending_update_count ? ' (' + (lang === 'fa' ? 'در انتظار: ' : 'pending: ') + wh.pending_update_count + ')' : '');
+        } else if (wh && wh.last_error) {
+          botLine.textContent += ' ' + (lang === 'fa' ? 'مشکل وب‌هوک: ' : 'Webhook problem: ') + wh.last_error;
+        }
+      } catch (e) {}
+    }
 
     const events = (d.telegram_events || '').split(',');
     document.querySelectorAll('.tg-event').forEach(cb => {
@@ -24544,16 +26118,23 @@ async function testTelegram(){
     toast(t('fillTokenChat'), true);
     return;
   }
-  const tglang = $m('tg-lang-hidden').value;
-  const msg = tglang === 'fa' ? 'SulgX متصل شد' : 'SulgX is connected';
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const res = await authenticatedFetch('/api/telegram/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chat, text: msg })
+      body: JSON.stringify({ tg_bot_token: token, tg_chat_id: chat })
     });
-    if (res.ok) toast(t('testMsgSent'));
-    else toast(t('failedToSend'), true);
+    const d = await res.json();
+    const botLine = $m('tg-bot-status-line');
+    if (d.ok) {
+      const detail = (d.bot_username ? '@' + d.bot_username + ' ' : '') + (d.webhook_url || '');
+      if (botLine) botLine.textContent = (lang === 'fa' ? 'ربات متصل شد' : 'Bot connected') + (detail ? ' — ' + detail : '');
+      toast(t('testMsgSent'));
+    } else {
+      const step = d.step ? ' (' + d.step + ')' : '';
+      if (botLine) botLine.textContent = (lang === 'fa' ? 'تست ناموفق بود' : 'Test failed') + step + (d.error ? ': ' + d.error : '');
+      toast(t('failedToSend'), true);
+    }
   } catch {
     toast(t('Error'), true);
   }
@@ -24788,7 +26369,7 @@ function clearLogSearch(){$m('log-search').value='';filterLogs();}
 async function clearLogs(){if(!(await confirmDialog(t('confirmClearLogs'))))return;await authenticatedFetch('/api/logs/clear',{method:'DELETE'});loadLogs();}
 async function fetchLogSize(){const r=await authenticatedFetch('/api/logs/size');const d=await r.json();toast(t('logSizeInfo', {n: d.count, size: d.size_kb}));}
 async function resetAllSettings() {
-    const msg = lang === 'fa' ? 'آیا مطمئن هستید؟ تمام تنظیمات (به جز رمز عبور) بازنشانی می‌شوند.' : 'Are you sure? All settings (except password) will return to defaults.';
+    const msg = lang === 'fa' ? 'آیا مطمئن هستید؟ تمام تنظیمات (به جز رمز عبور، تنظیمات ربات تلگرام و اسرار WEB/وب‌هوک) بازنشانی می‌شوند.' : 'Are you sure? All settings (except password, Telegram bot settings and WEB/webhook secrets) will return to defaults.';
     if (!(await confirmDialog(msg))) return;
     try {
         const r = await authenticatedFetch('/api/settings/reset', { method: 'POST' });
@@ -24812,7 +26393,7 @@ function startSSE() {
         safeSetText('sv-uptime', data.uptime);
         markStatsUpdated(data.timestamp);
         if(data.session_stats) renderSessionStats(data.session_stats);
-        if(data.sessions && $m('page-active-users') && $m('page-active-users').classList.contains('active')) renderActiveUsers(data.sessions, data.session_stats || null);
+        if(data.sessions && $m('page-active-users') && $m('page-active-users').classList.contains('active')) renderActiveUsers(data.sessions, data.session_stats || null, {mtprotoUnavailable: !!data.mtproto_unavailable});
     };
     sseConnection.onerror = async function() {
         sseConnection.close();
@@ -25428,7 +27009,7 @@ def build_xray_config(link: dict, proxy_line: dict, request: Request, address: s
             path = base
     else:
         if link.get("random_path", False):
-            path = "/" + secrets.token_hex(4) + path
+            path = "/" + _random_path_prefix(uid) + path
 
     sni = link.get("custom_sni", "").strip() or domain
     host = link.get("custom_host", "").strip() or domain
@@ -25509,7 +27090,7 @@ def build_xray_config(link: dict, proxy_line: dict, request: Request, address: s
         outbound["settings"] = {"servers": [{"address": address, "port": port, "password": uid}]}
     elif proto == "ss-ws":
         outbound["protocol"] = "shadowsocks"
-        outbound["settings"] = {"servers": [{"address": address, "port": port, "method": link.get("ss_method", "2022-blake3-aes-256-gcm"), "password": ss_password_for_client(link, link.get("ss_method", "2022-blake3-aes-256-gcm")), "uot": False}]}
+        outbound["settings"] = {"servers": [{"address": address, "port": port, "method": ss_client_method(link.get("ss_method", "2022-blake3-aes-256-gcm")), "password": ss_password_for_client(link, link.get("ss_method", "2022-blake3-aes-256-gcm")), "uot": False}]}
 
     dns_mode = link.get("xray_dns_mode", "direct")
     allowed_domains_str = link.get("xray_allowed_domains", "")
@@ -25644,6 +27225,9 @@ async def xray_balancer_config(uid: str, request: Request):
     if not link or not link["active"]:
         raise HTTPException(status_code=404, detail="Link not found or disabled")
     link = dict(link)
+    expires = parse_expires_at(link.get("expires_at"))
+    if expires and expires < datetime.now(UTC):
+        raise HTTPException(status_code=403, detail="link expired")
     if (link.get("protocol") or "") in PROXY_PROTOCOLS:
         raise HTTPException(status_code=422, detail="Xray config is not available for proxy inbounds, use the tg://, socks5:// or http:// link from the panel or subscription")
 
@@ -25755,7 +27339,7 @@ async def xray_balancer_config(uid: str, request: Request):
             ob["settings"] = {"servers": [{"address": ip, "port": port, "password": uid_link}]}
         elif _bproto == "ss-ws":
             ob["protocol"] = "shadowsocks"
-            ob["settings"] = {"servers": [{"address": ip, "port": port, "method": link.get("ss_method", "2022-blake3-aes-256-gcm"), "password": ss_password_for_client(link, link.get("ss_method", "2022-blake3-aes-256-gcm")), "uot": False}]}
+            ob["settings"] = {"servers": [{"address": ip, "port": port, "method": ss_client_method(link.get("ss_method", "2022-blake3-aes-256-gcm")), "password": ss_password_for_client(link, link.get("ss_method", "2022-blake3-aes-256-gcm")), "uot": False}]}
         outbounds.append(ob)
 
     allowed_domains_str = link.get("xray_allowed_domains", "")
@@ -25877,6 +27461,9 @@ async def xray_config(uid: str, request: Request):
     if not link or not link["active"]:
         raise HTTPException(status_code=404, detail="Link not found or disabled")
     link = dict(link)
+    expires = parse_expires_at(link.get("expires_at"))
+    if expires and expires < datetime.now(UTC):
+        raise HTTPException(status_code=403, detail="link expired")
     if (link.get("protocol") or "") in PROXY_PROTOCOLS:
         raise HTTPException(status_code=422, detail="Xray config is not available for proxy inbounds, use the tg://, socks5:// or http:// link from the panel or subscription")
 
@@ -25925,6 +27512,8 @@ async def dashboard_page(request: Request):
     current_prefix = prefix_row["value"].strip() if prefix_row and prefix_row["value"].strip() else ""
     if current_prefix and request.scope.get("root_path") != f"/{current_prefix}":
         raise HTTPException(status_code=404)
+    if not await _request_has_valid_session(request):
+        return RedirectResponse((request.scope.get("root_path") or "") + "/login", status_code=302)
     return HTMLResponse(content=PANEL_HTML)
 
 @app.get("/panel", response_class=HTMLResponse)
@@ -25934,6 +27523,8 @@ async def panel_page(request: Request):
     current_prefix = prefix_row["value"].strip() if prefix_row and prefix_row["value"].strip() else ""
     if current_prefix and request.scope.get("root_path") != f"/{current_prefix}":
         raise HTTPException(status_code=404)
+    if not await _request_has_valid_session(request):
+        return RedirectResponse((request.scope.get("root_path") or "") + "/login", status_code=302)
     return HTMLResponse(content=PANEL_HTML)
 
 
@@ -25941,7 +27532,7 @@ from starlette.convertors import Convertor, register_url_convertor
 
 
 class _Hex12Convertor(Convertor):
-    regex = "[0-9a-f]{12}"
+    regex = "[0-9a-f]{12}|[0-9a-f]{24}"
 
     def convert(self, value):
         return str(value).lower()
@@ -25954,6 +27545,7 @@ register_url_convertor("hex12", _Hex12Convertor())
 
 
 @app.api_route("/{token:hex12}/{rest:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+@limiter.limit("60/minute")
 async def webproxy_forwarder(request: Request, token: str, rest: str):
     token = str(token or "").strip().lower()
     link = _web_link_for_token(token)
@@ -25967,11 +27559,6 @@ async def webproxy_forwarder(request: Request, token: str, rest: str):
         raise HTTPException(status_code=404, detail="Not found")
     uid = str(link.get("uid", ""))
     body = await request.body()
-    if body:
-        try:
-            await consume_quota_partial(uid, len(body))
-        except Exception:
-            pass
     query = request.url.query.encode("latin-1") if request.url.query else b""
     bridge_v1 = _web_verify_token_bridge(request, token, link)
     if bridge_v1 is False:
@@ -25993,24 +27580,16 @@ async def dynamic_xhttp_router(full_path: str, request: Request):
     """
     base_paths = set()
     if full_path.startswith("api/v1/"):
+        if full_path != "api/v1/ws":
+            raise HTTPException(status_code=404, detail="Not Found")
         _bare_body = await request.body()
-        if _bare_body:
-            try:
-                await consume_quota_partial(_TELEMT_ROOT_CHILD_UID, len(_bare_body))
-            except Exception:
-                pass
         _bare_query = request.url.query.encode("latin-1") if request.url.query else b""
         return await _forward_http_to_telemt(request, _TELEMT_ROOT_CHILD_UID, "/" + full_path, _bare_query, body=_bare_body)
-    if request.method in ("GET", "HEAD") and re.fullmatch(r"[0-9a-f]{12}", full_path or ""):
+    if request.method in ("GET", "HEAD") and re.fullmatch(r"(?:[0-9a-f]{12}|[0-9a-f]{24})", full_path or ""):
         _bare_token = full_path.strip().lower()
         _bare_link = _web_link_for_token(_bare_token)
         if _bare_link is not None:
             _bare_body = await request.body()
-            if _bare_body:
-                try:
-                    await consume_quota_partial(str(_bare_link.get("uid", "")), len(_bare_body))
-                except Exception:
-                    pass
             _bare_query = request.url.query.encode("latin-1") if request.url.query else b""
             _bare_bridge_v1 = _web_verify_token_bridge(request, _bare_token, _bare_link)
             if _bare_bridge_v1 is False:
