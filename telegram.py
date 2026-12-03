@@ -49,6 +49,7 @@ TELEMT_VERSION = "3.5.17"
 _TELEMT_DEFAULT_BIN = "/usr/local/bin/telemt"
 _TELEMT_DEFAULT_DIR = "/data/telemt"
 _TELEMT_LOG_MAX = 500
+_TELEMT_WEB_SESSION_LIMIT = 1000
 _TELEMT_BACKOFF = (1, 2, 5, 10, 30)
 _TELEMT_MAX_FAILURES = 5
 _TELEMT_FAILURE_WINDOW = 60.0
@@ -68,10 +69,13 @@ _SECRET = b""
 _DOMAIN = "www.google.com"
 _AUTH_LOOKUP = None
 _COUNT_TRAFFIC = None
+_COUNT_FLUSH_BYTES = 65536
 _MTPROXY_QUOTA_OK = None
 _SESSION_ALLOWED = None
 ACTIVE_PROXY = {}
 _CLOSED_PROXY_SESSIONS = []
+_PROXY_IDLE_SECONDS = 300.0
+_PROXY_REAPER_STARTED = False
 
 
 def _record_proxy_session_closed(entry):
@@ -82,6 +86,24 @@ def _record_proxy_session_closed(entry):
     _CLOSED_PROXY_SESSIONS.append(row)
     if len(_CLOSED_PROXY_SESSIONS) > 512:
         del _CLOSED_PROXY_SESSIONS[:len(_CLOSED_PROXY_SESSIONS) - 512]
+
+
+async def _proxy_idle_reaper():
+    while True:
+        await asyncio.sleep(60.0)
+        _now = time.monotonic()
+        for _sid, _entry in list(ACTIVE_PROXY.items()):
+            _last = _entry.get("last_activity")
+            if _last is None:
+                continue
+            if _now - float(_last) > _PROXY_IDLE_SECONDS:
+                ACTIVE_PROXY.pop(_sid, None)
+                _writer = _entry.get("writer")
+                if _writer is not None:
+                    try:
+                        _writer.close()
+                    except Exception:
+                        pass
 
 
 def take_closed_proxy_sessions():
@@ -160,12 +182,23 @@ def mtproxy_links_for_uid(host, port, uid, domain="www.google.com"):
     }
 
 
+def _bracket_host(host):
+    text = str(host or "")
+    if text.startswith("[") and text.endswith("]"):
+        return text
+    try:
+        ipaddress.IPv6Address(text)
+        return "[" + text + "]"
+    except ValueError:
+        return text
+
+
 def socks5_link(host, port, username, password):
-    return "socks5://" + _url_quote(str(username), safe="") + ":" + _url_quote(str(password), safe="") + "@" + str(host) + ":" + str(port)
+    return "socks5://" + _url_quote(str(username), safe="") + ":" + _url_quote(str(password), safe="") + "@" + _bracket_host(host) + ":" + str(port)
 
 
 def http_proxy_link(host, port, username, password):
-    return "http://" + _url_quote(str(username), safe="") + ":" + _url_quote(str(password), safe="") + "@" + str(host) + ":" + str(port)
+    return "http://" + _url_quote(str(username), safe="") + ":" + _url_quote(str(password), safe="") + "@" + _bracket_host(host) + ":" + str(port)
 
 
 def stats():
@@ -359,6 +392,18 @@ def configure_proxy_callbacks(auth_lookup, count_traffic, mtproxy_quota_ok, sess
     _COUNT_TRAFFIC = count_traffic
     _MTPROXY_QUOTA_OK = mtproxy_quota_ok
     _SESSION_ALLOWED = session_allowed
+
+
+async def _count_traffic_remainder(link_uid, entry, up_flushed, down_flushed):
+    counted = 0
+    entry = entry or {}
+    up_rem = max(0, int(entry.get("bytes_up", 0) or 0) - int(up_flushed or 0))
+    if up_rem > 0 and _COUNT_TRAFFIC is not None:
+        counted += int(await _COUNT_TRAFFIC(link_uid, up_rem, "up") or 0)
+    down_rem = max(0, int(entry.get("bytes_down", 0) or 0) - int(down_flushed or 0))
+    if down_rem > 0 and _COUNT_TRAFFIC is not None:
+        counted += int(await _COUNT_TRAFFIC(link_uid, down_rem, "down") or 0)
+    return counted
 
 
 def _bind_error_text(port, exc):
@@ -722,12 +767,13 @@ async def _handle_mtproto_relay(reader, writer, prefix):
             return
         peer = writer.get_extra_info("peername")
         sid = "mtproxy-" + os.urandom(6).hex()
-        entry = {"id": sid, "username": link_uid, "protocol": "mtproto", "client_ip": peer[0] if peer else "", "started_at": datetime.now(timezone.utc).isoformat(), "bytes_up": 0, "bytes_down": 0, "bytes_flushed": 0, "writer": writer}
+        entry = {"id": sid, "username": link_uid, "protocol": "mtproto", "client_ip": peer[0] if peer else "", "started_at": datetime.now(timezone.utc).isoformat(), "bytes_up": 0, "bytes_down": 0, "bytes_flushed": 0, "last_activity": time.monotonic(), "writer": writer}
         ACTIVE_PROXY[sid] = entry
 
         async def _count(n, direction):
             nonlocal total_bytes, up_flushed, down_flushed
             total_bytes += n
+            entry["last_activity"] = time.monotonic()
             if link_uid:
                 _STATS["mtproxy_bytes"] += n
             pending = 0
@@ -737,15 +783,16 @@ async def _handle_mtproto_relay(reader, writer, prefix):
             else:
                 entry["bytes_down"] += n
                 pending = entry["bytes_down"] - down_flushed
-            if link_uid and _COUNT_TRAFFIC is not None and pending >= 1048576:
-                if await _COUNT_TRAFFIC(link_uid, pending):
+            if link_uid and _COUNT_TRAFFIC is not None and pending >= _COUNT_FLUSH_BYTES:
+                counted = await _COUNT_TRAFFIC(link_uid, pending, direction)
+                if counted:
                     if direction == "up":
-                        up_flushed += pending
+                        up_flushed += counted
                     else:
-                        down_flushed += pending
+                        down_flushed += counted
                     entry["bytes_flushed"] = up_flushed + down_flushed
-                    _MTPROXY_FLUSHED[link_uid] = int(_MTPROXY_FLUSHED.get(link_uid, 0) or 0) + pending
-                else:
+                    _MTPROXY_FLUSHED[link_uid] = int(_MTPROXY_FLUSHED.get(link_uid, 0) or 0) + counted
+                if counted < pending:
                     try:
                         writer.close()
                     except OSError:
@@ -792,10 +839,10 @@ async def _handle_mtproto_relay(reader, writer, prefix):
     finally:
         _LOG.info("mtproxy close peer=%s uid=%s bytes=%d reason=%s", peer_ip, link_uid or "unknown", total_bytes, close_reason)
         if link_uid and _COUNT_TRAFFIC is not None and total_bytes - (up_flushed + down_flushed) > 0:
-            remainder = total_bytes - (up_flushed + down_flushed)
             try:
-                if await _COUNT_TRAFFIC(link_uid, remainder):
-                    _MTPROXY_FLUSHED[link_uid] = int(_MTPROXY_FLUSHED.get(link_uid, 0) or 0) + remainder
+                counted = await _count_traffic_remainder(link_uid, entry, up_flushed, down_flushed)
+                if counted:
+                    _MTPROXY_FLUSHED[link_uid] = int(_MTPROXY_FLUSHED.get(link_uid, 0) or 0) + counted
             except (ConnectionError, asyncio.TimeoutError, OSError):
                 pass
         if upstream_writer is not None:
@@ -1515,7 +1562,7 @@ async def _handle_socks5_udp_associate(reader, writer, username, link, transport
         except ValueError:
             peer_addr = None
         sid = "socks5-udp-" + os.urandom(6).hex()
-        entry = {"id": sid, "username": username, "protocol": "socks5", "client_ip": peer_ip, "started_at": datetime.now(timezone.utc).isoformat(), "bytes_up": 0, "bytes_down": 0, "bytes_flushed": 0, "writer": writer}
+        entry = {"id": sid, "username": username, "protocol": "socks5", "client_ip": peer_ip, "started_at": datetime.now(timezone.utc).isoformat(), "bytes_up": 0, "bytes_down": 0, "bytes_flushed": 0, "last_activity": time.monotonic(), "writer": writer}
         ACTIVE_PROXY[sid] = entry
         loop = asyncio.get_running_loop()
         routes = {}
@@ -1526,6 +1573,7 @@ async def _handle_socks5_udp_associate(reader, writer, username, link, transport
             nonlocal total_bytes, up_flushed, down_flushed
             total_bytes += n
             _STATS["socks_bytes"] += n
+            entry["last_activity"] = time.monotonic()
             pending = 0
             if direction == "up":
                 entry["bytes_up"] += n
@@ -1533,15 +1581,15 @@ async def _handle_socks5_udp_associate(reader, writer, username, link, transport
             else:
                 entry["bytes_down"] += n
                 pending = entry["bytes_down"] - down_flushed
-            if _COUNT_TRAFFIC is not None and pending >= 1048576:
-                if await _COUNT_TRAFFIC(uid, pending):
+            if _COUNT_TRAFFIC is not None and pending >= _COUNT_FLUSH_BYTES:
+                counted = await _COUNT_TRAFFIC(uid, pending, direction)
+                if counted:
                     if direction == "up":
-                        up_flushed += pending
+                        up_flushed += counted
                     else:
-                        down_flushed += pending
+                        down_flushed += counted
                     entry["bytes_flushed"] = up_flushed + down_flushed
-                    return True
-                return False
+                return counted == pending
             return True
 
         async def _udp_recv():
@@ -1645,7 +1693,9 @@ async def _handle_socks5_udp_associate(reader, writer, username, link, transport
     finally:
         if link is not None and _COUNT_TRAFFIC is not None and total_bytes - (up_flushed + down_flushed) > 0:
             try:
-                await _COUNT_TRAFFIC(link.get("uid", ""), total_bytes - (up_flushed + down_flushed))
+                counted = await _count_traffic_remainder(link.get("uid", ""), entry, up_flushed, down_flushed)
+                if entry is not None and counted:
+                    entry["bytes_flushed"] = int(entry.get("bytes_flushed", 0) or 0) + counted
             except (ConnectionError, asyncio.TimeoutError, OSError):
                 pass
         if sid is not None:
@@ -1774,13 +1824,15 @@ async def _handle_socks5(reader, writer, transport="raw"):
         _LOG.info("socks5 connect user " + username + " to " + str(host) + ":" + str(port) + " transport " + str(transport) + " from " + peer_text)
         peer = writer.get_extra_info("peername")
         sid = "socks5-" + os.urandom(6).hex()
-        entry = {"id": sid, "username": username, "protocol": "socks5", "client_ip": peer[0] if peer else "", "started_at": datetime.now(timezone.utc).isoformat(), "bytes_up": 0, "bytes_down": 0, "bytes_flushed": 0, "destination": str(host) + ":" + str(port), "dest_host": str(host), "dest_port": int(port), "writer": writer}
+        entry = {"id": sid, "username": username, "protocol": "socks5", "client_ip": peer[0] if peer else "", "started_at": datetime.now(timezone.utc).isoformat(), "bytes_up": 0, "bytes_down": 0, "bytes_flushed": 0, "last_activity": time.monotonic(), "destination": str(host) + ":" + str(port), "dest_host": str(host), "dest_port": int(port), "writer": writer}
         ACTIVE_PROXY[sid] = entry
 
         async def _count(n, direction):
             nonlocal total_bytes, up_flushed, down_flushed
             total_bytes += n
             _STATS["socks_bytes"] += n
+            if entry is not None:
+                entry["last_activity"] = time.monotonic()
             pending = 0
             if entry is not None:
                 if direction == "up":
@@ -1789,15 +1841,16 @@ async def _handle_socks5(reader, writer, transport="raw"):
                 else:
                     entry["bytes_down"] += n
                     pending = entry["bytes_down"] - down_flushed
-            if _COUNT_TRAFFIC is not None and pending >= 1048576:
-                if await _COUNT_TRAFFIC(uid, pending):
+            if _COUNT_TRAFFIC is not None and pending >= _COUNT_FLUSH_BYTES:
+                counted = await _COUNT_TRAFFIC(uid, pending, direction)
+                if counted:
                     if direction == "up":
-                        up_flushed += pending
+                        up_flushed += counted
                     else:
-                        down_flushed += pending
+                        down_flushed += counted
                     if entry is not None:
                         entry["bytes_flushed"] = up_flushed + down_flushed
-                else:
+                if counted < pending:
                     try:
                         writer.close()
                     except OSError:
@@ -1854,7 +1907,9 @@ async def _handle_socks5(reader, writer, transport="raw"):
             _LOG.info("socks5 session end user " + username + " up " + str(entry.get("bytes_up", 0)) + " down " + str(entry.get("bytes_down", 0)) + " from " + peer_text)
         if link is not None and _COUNT_TRAFFIC is not None and total_bytes - (up_flushed + down_flushed) > 0:
             try:
-                await _COUNT_TRAFFIC(link.get("uid", ""), total_bytes - (up_flushed + down_flushed))
+                counted = await _count_traffic_remainder(link.get("uid", ""), entry, up_flushed, down_flushed)
+                if entry is not None and counted:
+                    entry["bytes_flushed"] = int(entry.get("bytes_flushed", 0) or 0) + counted
             except (ConnectionError, asyncio.TimeoutError, OSError):
                 pass
         if sid is not None:
@@ -1898,7 +1953,7 @@ async def _http_check_proxy_access(writer, headers):
 def _http_register_session(writer, username):
     peer = writer.get_extra_info("peername")
     sid = "http-" + os.urandom(6).hex()
-    entry = {"id": sid, "username": username, "protocol": "http-proxy", "client_ip": peer[0] if peer else "", "started_at": datetime.now(timezone.utc).isoformat(), "bytes_up": 0, "bytes_down": 0, "bytes_flushed": 0, "writer": writer}
+    entry = {"id": sid, "username": username, "protocol": "http-proxy", "client_ip": peer[0] if peer else "", "started_at": datetime.now(timezone.utc).isoformat(), "bytes_up": 0, "bytes_down": 0, "bytes_flushed": 0, "last_activity": time.monotonic(), "writer": writer}
     ACTIVE_PROXY[sid] = entry
     return sid, entry
 
@@ -2030,6 +2085,8 @@ async def _http_serve_connect(reader, writer, target, headers):
             nonlocal total_bytes, up_flushed, down_flushed
             total_bytes += n
             _STATS["http_bytes"] += n
+            if entry is not None:
+                entry["last_activity"] = time.monotonic()
             pending = 0
             if entry is not None:
                 if direction == "up":
@@ -2038,15 +2095,16 @@ async def _http_serve_connect(reader, writer, target, headers):
                 else:
                     entry["bytes_down"] += n
                     pending = entry["bytes_down"] - down_flushed
-            if _COUNT_TRAFFIC is not None and pending >= 1048576:
-                if await _COUNT_TRAFFIC(uid, pending):
+            if _COUNT_TRAFFIC is not None and pending >= _COUNT_FLUSH_BYTES:
+                counted = await _COUNT_TRAFFIC(uid, pending, direction)
+                if counted:
                     if direction == "up":
-                        up_flushed += pending
+                        up_flushed += counted
                     else:
-                        down_flushed += pending
+                        down_flushed += counted
                     if entry is not None:
                         entry["bytes_flushed"] = up_flushed + down_flushed
-                else:
+                if counted < pending:
                     try:
                         writer.close()
                     except OSError:
@@ -2097,7 +2155,9 @@ async def _http_serve_connect(reader, writer, target, headers):
     finally:
         if link is not None and _COUNT_TRAFFIC is not None and total_bytes - (up_flushed + down_flushed) > 0:
             try:
-                await _COUNT_TRAFFIC(link.get("uid", ""), total_bytes - (up_flushed + down_flushed))
+                counted = await _count_traffic_remainder(link.get("uid", ""), entry, up_flushed, down_flushed)
+                if entry is not None and counted:
+                    entry["bytes_flushed"] = int(entry.get("bytes_flushed", 0) or 0) + counted
             except (ConnectionError, asyncio.TimeoutError, OSError):
                 pass
         if sid is not None:
@@ -2170,6 +2230,8 @@ async def _http_serve_absolute(reader, writer, method, target, version, headers)
             nonlocal total_bytes, up_flushed, down_flushed
             total_bytes += n
             _STATS["http_bytes"] += n
+            if entry is not None:
+                entry["last_activity"] = time.monotonic()
             pending = 0
             if entry is not None:
                 if direction == "up":
@@ -2178,15 +2240,16 @@ async def _http_serve_absolute(reader, writer, method, target, version, headers)
                 else:
                     entry["bytes_down"] += n
                     pending = entry["bytes_down"] - down_flushed
-            if _COUNT_TRAFFIC is not None and pending >= 1048576:
-                if await _COUNT_TRAFFIC(uid, pending):
+            if _COUNT_TRAFFIC is not None and pending >= _COUNT_FLUSH_BYTES:
+                counted = await _COUNT_TRAFFIC(uid, pending, direction)
+                if counted:
                     if direction == "up":
-                        up_flushed += pending
+                        up_flushed += counted
                     else:
-                        down_flushed += pending
+                        down_flushed += counted
                     if entry is not None:
                         entry["bytes_flushed"] = up_flushed + down_flushed
-                else:
+                if counted < pending:
                     try:
                         writer.close()
                     except OSError:
@@ -2302,7 +2365,9 @@ async def _http_serve_absolute(reader, writer, method, target, version, headers)
     finally:
         if link is not None and _COUNT_TRAFFIC is not None and total_bytes - (up_flushed + down_flushed) > 0:
             try:
-                await _COUNT_TRAFFIC(link.get("uid", ""), total_bytes - (up_flushed + down_flushed))
+                counted = await _count_traffic_remainder(link.get("uid", ""), entry, up_flushed, down_flushed)
+                if entry is not None and counted:
+                    entry["bytes_flushed"] = int(entry.get("bytes_flushed", 0) or 0) + counted
             except (ConnectionError, asyncio.TimeoutError, OSError):
                 pass
         if sid is not None:
@@ -2519,6 +2584,10 @@ def _write_text(path, text):
         os.makedirs(parent, exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(text)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _telemt_tls_host_ok(value):
@@ -3821,7 +3890,7 @@ async def telemt_web_status(uid):
     healthy = data.get("lifecycle") == "running" and ingress.get("accepting_connections") is True
     sessions = 0
     session_rows = []
-    status, payload = await _telemt_api_async(entry["api_port"], entry["token"], "GET", "/v1/runtime/web/sessions?limit=200", timeout=5.0)
+    status, payload = await _telemt_api_async(entry["api_port"], entry["token"], "GET", "/v1/runtime/web/sessions?limit=" + str(_TELEMT_WEB_SESSION_LIMIT), timeout=5.0)
     if status == 200 and payload.get("ok"):
         rows = (payload.get("data") or {}).get("sessions") or []
         session_rows = rows if isinstance(rows, list) else []
@@ -3971,6 +4040,10 @@ async def start_all(multi_ports, auth_lookup, count_traffic, mtproxy_quota_ok, s
     status["socks"]["failed_ports"] = {str(k): v for k, v in failed.items()}
     status["http"]["failed_ports"] = {str(k): v for k, v in failed.items()}
     status["mtproxy"]["failed_ports"] = {str(k): v for k, v in failed.items()}
+    global _PROXY_REAPER_STARTED
+    if not _PROXY_REAPER_STARTED:
+        _PROXY_REAPER_STARTED = True
+        asyncio.create_task(_proxy_idle_reaper())
     if bound:
         status["socks"]["enabled"] = True
         status["http"]["enabled"] = True
