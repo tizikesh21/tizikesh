@@ -40,3 +40,4 @@ tests/
 *.spec.py
 .DS_Store
 Thumbs.db
+telemt/
